@@ -5,12 +5,32 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      skip-tests:
+        description: Reuse successful main CI or build a manual candidate
+        type: boolean
+        default: false
+      tag:
+        description: Expected release tag
+        type: string
+        required: true
+    outputs:
+      scoop-version:
+        value: ${{ jobs.scoop.outputs.version }}
+      tag:
+        value: ${{ jobs.candidate.outputs.tag }}
 
 permissions:
   contents: read
 
 jobs:
+  scoop:
+    uses: scoop-lang/scoop-base-cones/.github/workflows/latest-scoop.yml@527a51bb7df37a2159b4c9ee9a49d83fea9ec99299075949443001d8bfee88c1
+
   bundle:
+    needs: scoop
+    if: ${{ !inputs.skip-tests }}
     strategy:
       fail-fast: false
       matrix:
@@ -22,7 +42,7 @@ jobs:
           persist-credentials: false
       - uses: scoop-lang/scoop-base-cones/.github/actions/install-scoop@527a51bb7df37a2159b4c9ee9a49d83fea9ec99299075949443001d8bfee88c1
         with:
-          version: 0.1.2
+          version: ${{ needs.scoop.outputs.version }}
       - name: Set up Linux packaging tools
         if: runner.os == 'Linux'
         shell: bash
@@ -79,3 +99,76 @@ jobs:
           else
             python3 integration/test_bundle.py
           fi
+
+  candidate:
+    needs: scoop
+    runs-on: ubuntu-26.04
+    outputs:
+      tag: ${{ steps.package.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: project
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: scoop-lang/scoop-base-cones
+          ref: 527a51bb7df37a2159b4c9ee9a49d83fea9ec99299075949443001d8bfee88c1
+          path: tools
+          sparse-checkout: |
+            scripts/registry
+            .github/actions/install-scoop
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: scoop-lang/scoop
+          ref: v${{ needs.scoop.outputs.version }}
+          path: compiler
+          sparse-checkout: tooling/registry
+          persist-credentials: false
+      - uses: ./tools/.github/actions/install-scoop
+        with:
+          version: ${{ needs.scoop.outputs.version }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Check the tag, package the Cone and build the registry index
+        id: package
+        env:
+          EXPECTED_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          # scoop-bundle is a single Cone at the repository root.
+          tag=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          cone = tomllib.loads(Path("project/Cone.toml").read_text())["cone"]
+          print(f"{cone['group']}/{cone['name']}/v{cone['version']}")
+          PY
+          )
+          if [[ -n "$EXPECTED_TAG" && "$EXPECTED_TAG" != "$tag" ]]; then
+            echo "Expected $tag from Cone.toml, got $EXPECTED_TAG" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          scoop-pm package project --offline --target-dir "$RUNNER_TEMP/packages"
+          archive="$RUNNER_TEMP/packages/package/${tag%/*}/${tag##*/v}.tar.zst"
+          scoop-pm registry init --root candidate
+          scoop-pm registry add --root candidate "$archive"
+          jq -e '
+            .search == 1 and (.packages | length == 1) and
+            (.packages[0] | .group and .name and .description and
+              (.categories | length > 0) and (.keywords | length > 0))
+          ' candidate/packages.json
+          jq -e '.metadata | .repository and (.authors | length > 0)' candidate/metadata/*/*/*.json
+      - name: Test publication, retry and conflict handling in a local S3 bucket
+        run: |
+          python3 -m venv "$RUNNER_TEMP/registry-test"
+          "$RUNNER_TEMP/registry-test/bin/pip" install 'boto3>=1.38,<2' 'moto[s3]>=5.1,<6'
+          "$RUNNER_TEMP/registry-test/bin/python" tools/scripts/registry/test_publication.py compiler/tooling/registry candidate
+      - uses: actions/upload-artifact@v7
+        with:
+          name: registry-candidate
+          path: candidate/
+          if-no-files-found: error
+          compression-level: 0

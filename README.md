@@ -138,6 +138,12 @@ scoop pm package --check .
 
 集成测试使用当前系统的打包工具，在临时目录解包和运行示例，并检查传递依赖、缓存、错误恢复与驱动输出。Linux 额外需要 `rpm2cpio` 和 `cpio`，可以设置 `SCOOP_BUNDLE_TEST_MAKENSIS` 指向 `makensis` 来编译 NSIS 测试脚本。Windows 使用 MSVC 开发者环境、7-Zip 和 Windows Installer。各平台的准备步骤见 [CI](.github/workflows/ci.yml)。
 
+## 发布
+
+CI 在四种宿主环境运行测试，并用 Scoop PM 生成 `registry-candidate`。候选包在本地模拟的 S3 存储中验证上传、重试和冲突处理。手动运行 Release 时，输入与 `Cone.toml` 一致的标签，例如 `scoop/scoop-bundle/v0.1.0`，只生成并验证候选包。
+
+推送 `scoop/scoop-bundle/v<版本>` 标签才会向 registry 发布。Release 复用相同提交在 `main` 上通过的 CI，否则先跑完整测试。仓库 Actions 需要配置变量 `R2_ENDPOINT_URL`、`R2_BUCKET_NAME` 和密钥 `R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`。
+
 ## 许可
 
 可选择 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。
