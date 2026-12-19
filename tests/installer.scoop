@@ -3,6 +3,7 @@ package scoop.bundle
 import scoop.platform.fs.*
 import scoop.test.*
 import scoop.text.*
+import scoop.toml.Toml
 import scoop.uuid.Uuid
 
 private const val upgrade = "7c64998b-c73c-56bf-9b8b-63a4e06fd661"
@@ -28,6 +29,32 @@ private fun testInstaller(dir: Path, format: String, options: String): Installer
 
 @Test
 private class InstallerTests {
+    @Test
+    fun toolPaths() {
+        assertEquals("C:\\Tools\\wix.exe", path("\\\\?\\C:\\Tools\\wix.exe").winPath())
+        assertEquals(
+            "\\\\share\\tools\\wix.exe",
+            path("\\\\?\\UNC\\share\\tools\\wix.exe").winPath()
+        )
+        val dir = createTempDirectory()
+        try {
+            val file = dir.at("tool.exe")
+            file.writeText("test")
+            val config = settings(
+                Toml
+                    .parse(
+                        "schema=1\nidentifier='org.example.tool'\nname='demo'\nversion='1.0.0'\n[tools]\nwix='tool.exe'"
+                    )
+                    .root,
+                dir.at("bundle.toml")
+            )
+            val tool = Tools(config, Inputs()).get("wix")
+            assertEquals(file.canonicalize().winPath(), tool.decodeUtf8())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test
     fun stableIdentity() {
         val code = Uuid.parse(upgrade)
