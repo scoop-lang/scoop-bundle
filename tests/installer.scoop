@@ -1,0 +1,99 @@
+package scoop.bundle
+
+import scoop.platform.fs.*
+import scoop.test.*
+import scoop.text.*
+import scoop.uuid.Uuid
+
+private const val upgrade = "7c64998b-c73c-56bf-9b8b-63a4e06fd661"
+
+private fun testInstaller(dir: Path, format: String, options: String): Installer {
+    val config = demoConfig(
+        "display-name='Tool @ Home & Co.'\n[windows]\nnotifications=true\n" +
+            options +
+            "\n[windows.msi]\nupgrade-code='" +
+            upgrade +
+            "'"
+    )
+    val file = dir.at("input.exe")
+    file.writeText("payload")
+    val input = Input(config, file, targetFor("x86_64-pc-windows-msvc-ucrt"), "release", dir, [])
+    val scratch = dir.at(format)
+    scratch.createDirectory()
+    val d = Deployment(input, format, scratch, dir)
+    d.payload()
+    d.add(file, "data/a b.txt")
+    return Installer(d, dir.at("demo." + (if (format == "msi") "msi" else "exe")), false)
+}
+
+@Test
+private class InstallerTests {
+    @Test
+    fun stableIdentity() {
+        val code = Uuid.parse(upgrade)
+        val id = componentGuid(code, true, "file", "Assets/A.txt")
+        assertEquals("206888af-9f3d-5d21-a696-3d8e4334e1f5", id.toString())
+        assertEquals(id, componentGuid(code, true, "file", "assets\\a.txt"))
+        assertFalse(id == componentGuid(code, false, "file", "assets/a.txt"))
+        assertEquals(
+            "{adc757a5-b239-51d8-8d8b-410a10aa606d}",
+            notificationClass("org.example.demo")
+        )
+    }
+
+    @Test
+    fun versionsAndNames() {
+        assertEquals("1.2.3.0", windowsVersion(demoConfig(), "nsis"))
+        val _ = assertFailsWith<BundleError> {
+            val _ = windowsVersion(demoConfig("", "1.0.0-rc.1"), "msi")
+        }
+        val _ = assertFailsWith<BundleError> {
+            val _ = windowsVersion(demoConfig("", "256.2.1"), "msi")
+        }
+        assertEquals(
+            "1.2.3",
+            windowsVersion(
+                demoConfig("[windows.msi]\nproduct-version='1.2.3'", "1.2.3-beta"),
+                "msi"
+            )
+        )
+        for (text in ["CON", "nul.txt", "com2.exe", "a."]) {
+            val _ = assertFailsWith<BundleError> { windowsName(text) }
+        }
+        assertTrue(vcRuntime("VCRUNTIME140.dll"))
+        assertFalse(vcRuntime("msvcrt.dll"))
+    }
+
+    @Test
+    fun installerSources() {
+        val dir = createTempDirectory()
+        try {
+            val nsis = testInstaller(dir, "nsis", "[windows.nsis]\ndesktop-shortcut=true")
+            val script = nsis.nsisScript()
+            assertTrue(script.contains("Tool @ Home & Co."))
+            assertTrue(script.contains("System.AppUserModel.ToastActivatorCLSID"))
+            assertTrue(script.contains("Delete \"$INSTDIR\\data\\a b.txt\""))
+            assertTrue(script.contains("SetShellVarContext current"))
+            val _ = assertFailsWith<BundleError> { nsis.d.unused("DATA/A B.txt") }
+            val compiler = envText("SCOOP_BUNDLE_TEST_MAKENSIS")
+            if (compiler != None && host == "linux") {
+                val source = dir.at("setup.nsi")
+                source.writeText(script)
+                val _ = runTool(
+                    path(compiler!!),
+                    ["-V2", "-INPUTCHARSET", "UTF8", source.decodeUtf8()]
+                )
+                assertTrue(nsis.output.isFile())
+            }
+            val msi = testInstaller(dir, "msi", "install-mode='per-machine'")
+            val xml = msi.msiSource()
+            assertTrue(xml.contains("Tool @ Home &amp; Co."))
+            assertTrue(xml.contains("Scope=\"perMachine\""))
+            assertTrue(xml.contains("System.AppUserModel.ToastActivatorCLSID"))
+            assertTrue(xml.contains("Root=\"HKLM\""))
+            assertTrue(xml.contains("Name=\"a b.txt\""))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+}

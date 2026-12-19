@@ -1,0 +1,225 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.compiler.includeStr
+import scoop.platform.fs.*
+import scoop.text.*
+import scoop.uuid.Uuid
+
+private fun wix(value: String): String = xml(value.replace("$(", "$$("))
+    .replace("\r", "&#13;")
+    .replace("\n", "&#10;")
+    .replace("\t", "&#9;")
+
+fun componentGuid(upgrade: Uuid, user: Boolean, kind: String, path: String): Uuid {
+    val scope = if (user) "user" else "machine"
+    return version5(upgrade, scope + ":" + kind + ":" + path.replace("/", "\\").lowercaseAscii())
+}
+
+private class WixPackage(val job: Installer, val upgrade: Uuid) {
+    private val rows = ArrayList<String>()
+    private val refs = ArrayList<String>()
+    private val key = wix(job.key)
+    private val hive = job.hive
+    private val name = wix(job.config.displayName)
+    private val keyPath = if (job.user) "no" else "yes"
+    private val appId = job.id
+
+    private fun guid(kind: String, path: String): Uuid = componentGuid(
+        upgrade,
+        job.user,
+        kind,
+        path
+    )
+    private fun folder(path: String): String = if (path == "")
+        "INSTALLFOLDER"
+    else
+        "d" + guid("directory", path).toHexString()
+
+    private fun component(kind: String, path: String, directory: String, body: String) {
+        val uuid = guid(kind, path)
+        val id = "c" + uuid.toHexString()
+        rows
+            .add(
+                f"  <Component Id=\"${id}\" Guid=\"${uuid}\" Directory=\"${
+                    directory
+                }\" Bitness=\"always64\">${body}"
+            )
+        if (job.user)
+            rows
+                .add(
+                    f"    <RegistryValue Root=\"HKCU\" Key=\"${key}\\Components\" Name=\"${
+                        id
+                    }\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />"
+                )
+        rows.add("  </Component>")
+        refs.add(f"    <ComponentRef Id=\"${id}\" />")
+    }
+
+    private fun payload() {
+        if (job.icon) {
+            val file = wix(job.d.root.at(iconFile).winPath())
+            rows
+                .add(
+                    f"  <Icon Id=\"AppIcon\" SourceFile=\"${
+                        file
+                    }\" /><Property Id=\"ARPPRODUCTICON\" Value=\"AppIcon\" />"
+                )
+        }
+        val root = f"<Directory Id=\"INSTALLFOLDER\" Name=\"${appId}\" />"
+        rows
+            .add(
+                if (job.user)
+                    f"  <StandardDirectory Id=\"LocalAppDataFolder\"><Directory Id=\"LocalProgramsFolder\" Name=\"Programs\">${
+                        root
+                    }</Directory></StandardDirectory>"
+                else
+                    f"  <StandardDirectory Id=\"ProgramFiles64Folder\">${root}</StandardDirectory>"
+            )
+        for (dir in job.directories) {
+            if (dir == "") continue
+            val parent = folder(parentOf(dir))
+            val id = folder(dir)
+            val leaf = wix(baseOf(dir))
+            rows
+                .add(
+                    f"  <DirectoryRef Id=\"${parent}\"><Directory Id=\"${id}\" Name=\"${
+                        leaf
+                    }\" /></DirectoryRef>"
+                )
+        }
+        for (file in job.files) {
+            val id = "f" + guid("file", file).toHexString()
+            val leaf = wix(baseOf(file))
+            val source = wix(job.d.root.at(file).winPath())
+            val body = f"<File Id=\"${id}\" Name=\"${leaf}\" Source=\"${source}\" KeyPath=\"${
+                keyPath
+            }\" />"
+            component("file", file, folder(parentOf(file)), body)
+        }
+        for (dir in job.directories) {
+            val id = folder(dir)
+            component(
+                "folder",
+                dir,
+                id,
+                f"<CreateFolder /><RemoveFolder Id=\"r${id}\" On=\"uninstall\" />"
+            )
+        }
+    }
+
+    private fun shortcut(start: Boolean) {
+        val folder = if (start) "ApplicationProgramsFolder" else "DesktopFolder"
+        if (start)
+            rows
+                .add(
+                    f"  <StandardDirectory Id=\"ProgramMenuFolder\"><Directory Id=\"ApplicationProgramsFolder\" Name=\"${
+                        appId
+                    }\" /></StandardDirectory>"
+                )
+        else
+            rows.add("  <StandardDirectory Id=\"DesktopFolder\" />")
+        val target = wix("[INSTALLFOLDER]" + job.d.mainName)
+        val icon = if (job.icon) " Icon=\"AppIcon\"" else ""
+        var body = f"<Shortcut Id=\"s${folder}\" Name=\"${name}\" Target=\"${
+            target
+        }\" WorkingDirectory=\"INSTALLFOLDER\"${
+            icon
+        }><ShortcutProperty Key=\"System.AppUserModel.ID\" Value=\"${appId}\" />"
+        if (job.notify)
+            body += "<ShortcutProperty Key=\"System.AppUserModel.ToastActivatorCLSID\" Value=\"" +
+                notificationClass(appId) +
+                "\" />"
+        body += "</Shortcut>"
+        if (start) body += "<RemoveFolder Id=\"RemoveProgramsFolder\" On=\"uninstall\" />"
+        if (!job.user)
+            body += f"<RegistryValue Root=\"HKLM\" Key=\"${key}\\Shortcuts\" Name=\"${
+                folder
+            }\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />"
+        component("shortcut", folder, folder, body)
+    }
+
+    private fun notification() {
+        val clsid = notificationClass(appId)
+        var body = f"<RegistryKey Root=\"${hive}\" Key=\"Software\\Classes\\AppUserModelId\\${
+            appId
+        }\"><RegistryValue Name=\"DisplayName\" Type=\"string\" Value=\"${
+            name
+        }\" /><RegistryValue Name=\"CustomActivator\" Type=\"string\" Value=\"${
+            clsid
+        }\" KeyPath=\"${keyPath}\" />"
+        if (job.icon)
+            body += f"<RegistryValue Name=\"IconUri\" Type=\"string\" Value=\"[INSTALLFOLDER]${
+                iconFile
+            }\" />"
+        val server = wix("\"[INSTALLFOLDER]" + job.d.mainName + "\" -Embedding")
+        body += f"</RegistryKey><RegistryKey Root=\"${hive}\" Key=\"Software\\Classes\\CLSID\\${
+            clsid
+        }\\LocalServer32\"><RegistryValue Type=\"string\" Value=\"${server}\" /></RegistryKey>"
+        component("notification", "activation", "INSTALLFOLDER", body)
+    }
+
+    fun source(): String {
+        val publisher = singleLine(
+            job.config.meta("publisher") ?: fail("MSI requires bundle.publisher"),
+            "publisher"
+        )
+        payload()
+        if (job.start) shortcut(true)
+        if (job.desktop) shortcut(false)
+        if (job.notify) notification()
+        val fields = HashMap<String, String>()
+        fields["name"] = name
+        fields["publisher"] = wix(publisher)
+        fields["version"] = job.version
+        fields["upgrade"] = upgrade.toString()
+        fields["scope"] = if (job.user) "perUser" else "perMachine"
+        fields["identifier"] = appId
+        fields["hive"] = hive
+        fields["key"] = key
+        fields["other"] = job.other
+        fields["contents"] = rows.joinToString("\n")
+        fields["owner"] = guid("owner", "").toString()
+        fields["components"] = refs.joinToString("\n")
+        return render(includeStr("package.wxs"), fields)
+    }
+}
+
+fun Installer.msiSource(): String {
+    val upgrade = Uuid.parseOrNone(config.windows.table("msi").required("upgrade-code")) ?:
+        fail("MSI upgrade-code must be a UUID")
+    ensure(upgrade != Uuid.NIL, "MSI upgrade-code must not be nil")
+    return WixPackage(this, upgrade).source()
+}
+
+fun Installer.buildMsi() {
+    val source = d.scratch.at("installer.wxs")
+    source.writeText(msiSource())
+    val ui = d.tools.get("wix-ui-extension").winPath()
+    // WiX uses the system ANSI code page for intermediate CAB file paths.
+    val temp = createTempDirectory(prefix = "scoop-bundle-wix-")
+    try {
+        d
+            .tools
+            .run(
+                "wix",
+                [
+                    "build",
+                    "-nologo",
+                    "-arch",
+                    "x64",
+                    "-pdbtype",
+                    "none",
+                    "-ext",
+                    ui,
+                    "-intermediateFolder",
+                    temp.winPath(),
+                    "-o",
+                    output.winPath(),
+                    source.winPath()
+                ]
+            )
+    } finally {
+        temp.deleteRecursively()
+    }
+}

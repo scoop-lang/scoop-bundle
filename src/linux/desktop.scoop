@@ -1,0 +1,152 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.platform.fs.*
+import scoop.text.*
+import scoop.toml.*
+
+private fun desktopText(text: String): String = text
+    .replace("\\", "\\\\")
+    .replace("\n", "\\n")
+    .replace("\r", "\\r")
+    .replace("\t", "\\t")
+
+fun desktopArgument(text: String): String {
+    var value = "\""
+    for (c in text) {
+        ensure(c.code != 0, "NUL in desktop argument")
+        if (c == '%') value += "%"
+        if (c == '"' || c == '\\' || c == '$' || c.code == 96) value += "\\"
+        value += c.toString()
+    }
+    return desktopText(value + "\"")
+}
+
+private fun desktopId(text: String): Boolean = text !=
+    "" &&
+    text.all { alpha(it) || digit(it) || it == '-' }
+
+fun Settings.desktop(portable: Boolean, icon: Boolean): String {
+    val categories = linux.strings("categories")
+    ensure(categories.all { desktopId(it) }, "invalid desktop category")
+    val category = if (categories.size == 0L) "Utility" else categories.joinToString(";")
+    val command = desktopArgument(if (portable) name else "/usr/bin/" + name)
+    val iconLine = if (icon) "Icon=" + id + "\n" else ""
+    var result = "[Desktop Entry]\nType=Application\nVersion=1.0\nName=" +
+        desktopText(displayName) +
+        "\nExec=" +
+        command +
+        "\nTerminal=" +
+        linux.flag("terminal").toString() +
+        "\nCategories=" +
+        category +
+        ";\n" +
+        iconLine
+    val description = meta("description")
+    if (description != None) result += "Comment=" + desktopText(description!!) + "\n"
+    result += "StartupWMClass=" + id + "\n"
+    val actions = linux.items("actions")
+    if (actions.size == 0L) return result
+    val ids = ArrayList<String>()
+    var details = ""
+    for (action in actions) {
+        val key = action.required("id")
+        val title = action.required("title")
+        ensure(desktopId(key) && key !in ids, "invalid or duplicate desktop action " + key)
+        ensure(title != "" && !title.any { it.code == 0 }, "invalid desktop action title")
+        ids.add(key)
+        details += "\n[Desktop Action " +
+            key +
+            "]\nName=" +
+            desktopText(title) +
+            "\nExec=" +
+            command
+        for (arg in action.strings("arguments"))
+            details += " " + desktopArgument(arg)
+        details += "\n" + iconLine
+    }
+    return result + "Actions=" + ids.joinToString(";") + ";\n" + details
+}
+
+private fun Deployment.linuxIcon(): Path? {
+    val icons = config.icons
+    if (icons.size == 0L) return None
+    val file = icons
+        .find {
+            it.leaf().lowercaseAscii().endsWith(".png") ||
+                it.leaf().lowercaseAscii().endsWith(".ico")
+        } ?:
+        fail("Linux icons require PNG or ICO")
+    inputs.watch(file)
+    val output = generated("usr/share/icons/hicolor/256x256/apps/" + config.id + ".png")
+    val header = file.header(24L)
+    if (header.size >= 24L && header.big(0L) == 0x89504e47L) {
+        ensure(header.big(16L) == header.big(20L), "Linux icon must be square")
+        if (header.big(16L) == 256L) {
+            val _ = file.copyTo(output)
+            return Some(output)
+        }
+    }
+    val _ = tools.get("convert", Some("magick"))
+    val size = tools
+        .read("convert", [file.decodeUtf8() + "[0]", "-format", "%w %h", "info:"])
+        .trim()
+        .split(" ")
+    ensure(size.size == 2L && size[0L] == size[1L], "Linux icon must be square")
+    tools
+        .run(
+            "convert",
+            [
+                file.decodeUtf8() + "[0]",
+                "-filter",
+                "Lanczos",
+                "-resize",
+                "256x256",
+                output.decodeUtf8()
+            ]
+        )
+    return Some(output)
+}
+
+fun buildLinux(d: Deployment): String {
+    val name = d.config.name
+    val id = d.config.id
+    ensure(
+        (alpha(name.getCharAt(0L)) || digit(name.getCharAt(0L))) &&
+            name.all { alpha(it) || digit(it) || it in ['-', '+', '.', '_'] },
+        "invalid Linux package name " + name
+    )
+    if (d.format == "deb")
+        ensure(
+            name.charLength >= 2L && name == name.lowercaseAscii() && !name.contains("_"),
+            "invalid Debian package name " + name
+        )
+    d.payload()
+    val code = d.collectElf()
+    val app = d.format == "appimage"
+    val icon = d.linuxIcon()
+    val text = d.config.desktop(app, icon != None)
+    d.generated("usr/share/applications/" + id + ".desktop").writeText(text)
+    if (app) {
+        val png = icon ?: fail("AppImage requires a PNG or ICO in bundle.icons")
+        d.generated(id + ".desktop").writeText(text)
+        val _ = png.copyTo(d.generated(id + ".png"))
+        d.link(".DirIcon", id + ".png")
+        val launch = d.generated("AppRun")
+        launch
+            .writeText(
+                "#!/bin/sh\nHERE=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd) || exit 1\nexec \"$HERE/" +
+                    d.mainDest +
+                    "\" \"$@\"\n"
+            )
+        d.tools.run("chmod", ["755", launch.decodeUtf8()])
+    } else
+        d.link("usr/bin/" + name, "../lib/" + id + "/bin/" + name)
+    d.relocateElf(code)
+    d.tools.run("chmod", ["-R", "go-w", d.root.decodeUtf8()])
+    return when (d.format) {
+        case "deb" -> d.debian()
+        case "rpm" -> d.rpm()
+        else -> d.appImage()
+    }
+}

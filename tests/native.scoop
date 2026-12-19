@@ -1,0 +1,103 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.platform.fs.*
+import scoop.test.*
+import scoop.text.*
+
+// One PE32+ section at RVA 0x1000 and file offset 0x200. Only the directories
+// used by the import reader are populated, including a forwarded export.
+private class PeFixture {
+    private val data = MutableArray<Byte>(1024L) { _ -> 0.toByte() }
+
+    fun word(offset: Long, value: Long) {
+        var left = value
+        var i = 0L
+        while (i < 4L) {
+            data[offset + i] = (left % 256L).toByte()
+            left /= 256L
+            i += 1L
+        }
+    }
+
+    private fun name(offset: Long, value: String) {
+        var cursor = offset
+        for (byte in value.toByteArray()) {
+            data[cursor] = byte
+            cursor += 1L
+        }
+    }
+
+    init {
+        name(0L, "MZ")
+        word(60L, 64L)
+        name(64L, "PE")
+        word(68L, 0x18664L)
+        word(84L, 240L)
+        word(88L, 0x20bL)
+        word(104L, 0x1100L)
+        word(148L, 512L)
+        word(196L, 16L)
+
+        word(340L, 0x1000L)
+        word(344L, 512L)
+        word(348L, 512L)
+
+        word(200L, 0x1000L)
+        word(204L, 96L)
+        word(532L, 1L)
+        word(540L, 0x1028L)
+        word(552L, 0x1030L)
+        name(560L, "Exported.Func")
+
+        word(208L, 0x1060L)
+        word(212L, 40L)
+        word(620L, 0x1090L)
+        name(656L, "Normal.dll")
+
+        word(304L, 0x10c0L)
+        word(308L, 64L)
+        word(704L, 1L)
+        word(708L, 0x1110L)
+        name(784L, "Delayed.dll")
+    }
+
+    fun read(file: Path): PeImage {
+        file.writeAllBytes(Array<Byte>(data.size) { data[it] })
+        return inspectPe(file, "demo.exe") ?: fail("missing PE")
+    }
+}
+
+@Test
+private class NativeTests {
+    @Test
+    fun normalDelayedAndForwardedPeDependencies() {
+        val dir = createTempDirectory()
+        try {
+            val fixture = PeFixture()
+            val file = dir.at("demo.exe")
+            val pe = fixture.read(file)
+            assertTrue(pe.executable)
+            assertFalse(pe.library)
+            assertEquals(3L, pe.imports.size)
+            assertEquals("Normal.dll", pe.imports["normal.dll"]!!)
+            assertEquals("Delayed.dll", pe.imports["delayed.dll"]!!)
+            assertEquals("Exported.dll", pe.imports["exported.dll"]!!)
+            fixture.word(708L, 0x2000L)
+            val _ = assertFailsWith<BundleError> { val _ = fixture.read(file) }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun targetAbiAndSystemLibraries() {
+        val gnu = targetFor("x86_64-unknown-linux-gnu")
+        assertEquals("/lib64/ld-linux-x86-64.so.2", gnu.interpreter())
+        assertTrue(gnu.systemElf("libc.so.6"))
+        assertFalse(gnu.systemElf("libstdc++.so.6"))
+        val musl = targetFor("aarch64-unknown-linux-musl")
+        assertTrue(musl.muslLib("libc.musl-aarch64.so.1"))
+        assertFalse(musl.systemElf("libc.so.6"))
+    }
+}

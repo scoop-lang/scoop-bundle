@@ -1,0 +1,193 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.platform.fs.*
+import scoop.text.*
+import scoop.toml.*
+
+fun singleLine(value: String, key: String): String {
+    ensure(
+        value.trim() != "" && !value.any { it.code < 32 || it.code == 127 },
+        key + " must be a nonempty single line"
+    )
+    return value
+}
+
+private fun Deployment.releaseVersion(): String {
+    val version = config.linux.table(format).string("version")
+    if (version != None) return singleLine(version!!, format + ".version")
+    ensure(
+        config.version == config.baseVersion,
+        "pre-release/build metadata requires bundle.linux." + format + ".version"
+    )
+    return config.version
+}
+
+private fun Settings.description(): String {
+    val text = (meta("description") ?: fail("bundle.description is required"))
+        .replace("\r\n", "\n")
+        .trim()
+    ensure(text != "" && !text.contains("\r"), "invalid bundle.description")
+    return text
+}
+
+fun Deployment.debian(): String {
+    val deb = config.linux.table("deb")
+    val version = releaseVersion()
+    val revision = singleLine(deb.string("revision") ?: "1", "deb.revision")
+    ensure(
+        digit(version.getCharAt(0L)) &&
+            version.all { alpha(it) || digit(it) || it in ['.', '+', ':', '~', '-'] },
+        "invalid Debian version"
+    )
+    ensure(
+        revision.all { alpha(it) || digit(it) || it in ['+', '.', '~'] },
+        "invalid Debian revision"
+    )
+    val release = version + "-" + revision
+    val arch = if (target.arch == "aarch64") "arm64" else "amd64"
+    val maintainer = singleLine(deb.required("maintainer"), "deb.maintainer")
+    val section = singleLine(deb.string("section") ?: "utils", "deb.section")
+    val description = config
+        .description()
+        .split("\n")
+        .joinToString("\n ") { if (it == "") "." else it }
+    var control = "Package: " +
+        config.name +
+        "\nVersion: " +
+        release +
+        "\nArchitecture: " +
+        arch +
+        "\nMaintainer: " +
+        maintainer +
+        "\nSection: " +
+        section +
+        "\nPriority: optional\nDescription: " +
+        description +
+        "\n"
+    val depends = deb.strings("depends")
+    if (depends.size > 0L)
+        control += "Depends: " + depends.joinToString(", ") { singleLine(it, "deb.depends") } + "\n"
+    val homepage = config.meta("homepage")
+    if (homepage != None) control += "Homepage: " + singleLine(homepage!!, "homepage") + "\n"
+    generated("DEBIAN/control").writeText(control)
+    tools.run("chmod", ["755", root.at("DEBIAN").decodeUtf8()])
+    tools.run("chmod", ["644", root.at("DEBIAN/control").decodeUtf8()])
+    val artifact = config.name + "_" + release + "_" + arch + ".deb"
+    tools
+        .run(
+            "dpkg-deb",
+            ["--build", "--root-owner-group", root.decodeUtf8(), next.at(artifact).decodeUtf8()]
+        )
+    return artifact
+}
+
+private fun rpmText(text: String): String = text.replace("%", "%%")
+
+private fun rpmFiles(path: Path, prefix: String, files: ArrayList<String>) {
+    for (file in path.children()) {
+        val name = prefix + "/" + singleLine(file.leaf(), "RPM path")
+        val dir = file.metadata(false).kind == FileKind.Directory
+        if (dir) rpmFiles(file, name, files)
+        if (dir &&
+            name in
+            [
+                "/usr",
+                "/usr/bin",
+                "/usr/lib",
+                "/usr/share",
+                "/usr/share/applications",
+                "/usr/share/icons"
+            ]
+        )
+            continue
+        val escaped = rpmText(name).replace("\\", "\\\\").replace("\"", "\\\"")
+        files.add((if (dir) "%dir " else "") + "\"" + escaped + "\"")
+    }
+}
+
+fun Deployment.rpm(): String {
+    val options = config.linux.table("rpm")
+    val version = releaseVersion()
+    val release = singleLine(options.string("release") ?: "1", "rpm.release")
+    for (field in [version, release])
+        ensure(
+            field.all { alpha(it) || digit(it) || it in ['.', '_', '+', '~', '^'] },
+            "invalid RPM version/release"
+        )
+    val description = rpmText(config.description())
+    val license = singleLine(
+        config.meta("license") ?: fail("RPM requires bundle.license"),
+        "license"
+    )
+    val files = ArrayList<String>()
+    rpmFiles(root, "", files)
+    val spec = scratch.at("bundle.spec")
+    var header =
+        "%global __os_install_post %{nil}\n%global debug_package %{nil}\n%global _build_id_links none\nName: " +
+            config.name +
+            "\nVersion: " +
+            version +
+            "\nRelease: " +
+            release +
+            "\nSummary: " +
+            description.substringBefore("\n") +
+            "\nLicense: " +
+            rpmText(license) +
+            "\nAutoReqProv: no\n"
+    val homepage = config.meta("homepage")
+    if (homepage != None) header += "URL: " + rpmText(singleLine(homepage!!, "homepage")) + "\n"
+    for (req in options.strings("requires")) {
+        val parts = singleLine(req, "rpm.requires").split(" ").filter { it != "" }
+        ensure(
+            parts.size == 1L || (parts.size == 3L && parts[1L] in ["=", ">=", "<=", ">", "<"]),
+            "RPM requirement must be NAME or NAME OP VERSION"
+        )
+        header += "Requires: " + rpmText(req) + "\n"
+    }
+    spec
+        .writeText(
+            header +
+                "\n%description\n" +
+                description +
+                "\n\n%install\nmkdir -p \"$RPM_BUILD_ROOT\"\ncp -a \"$SCOOP_RPM_PAYLOAD/.\" \"$RPM_BUILD_ROOT/\"\n\n%files\n%defattr(-,root,root,-)\n" +
+                files.joinToString("\n") +
+                "\n"
+        )
+    val env = HashMap<String, String>()
+    env["SCOOP_RPM_PAYLOAD"] = root.decodeUtf8()
+    val top = scratch.at("rpmbuild")
+    tools
+        .run(
+            "rpmbuild",
+            [
+                "-bb",
+                "--define",
+                "_topdir " + top.decodeUtf8(),
+                "--target",
+                target.arch,
+                spec.decodeUtf8()
+            ],
+            variables = env
+        )
+    val artifact = config.name + "-" + version + "-" + release + "." + target.arch + ".rpm"
+    top.at("RPMS").at(target.arch).at(artifact).moveTo(next.at(artifact))
+    return artifact
+}
+
+fun Deployment.appImage(): String {
+    val runtime = tools.get("appimage-runtime", Some("runtime-" + target.arch))
+    elfMachine(runtime.header(20L), target)
+    val artifact = config.name + "-" + config.version + "-" + target.arch + ".AppImage"
+    val out = next.at(artifact).decodeUtf8()
+    val env = HashMap<String, String>()
+    env["ARCH"] = target.arch
+    tools
+        .run(
+            "appimagetool",
+            ["--runtime-file", runtime.decodeUtf8(), root.decodeUtf8(), out],
+            variables = env
+        )
+    tools.run("chmod", ["755", out])
+    return artifact
+}

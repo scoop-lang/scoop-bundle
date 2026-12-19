@@ -1,0 +1,193 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.platform.env.*
+import scoop.platform.fs.*
+import scoop.platform.io.*
+import scoop.text.*
+
+fun joinPath(folder: String, name: String): String = if (folder == "") name else folder + "/" + name
+
+fun parentOf(name: String): String {
+    val pos = name.lastIndexOf("/")
+    return if (pos < 0L) "" else name.substring(0L, pos)
+}
+
+fun baseOf(name: String): String = name.substring(name.lastIndexOf("/") + 1L)
+
+fun relative(from: String, to: String): String {
+    val left = from.split("/").filter { it != "" }
+    val right = to.split("/").filter { it != "" }
+    var i = 0L
+    while (i < left.size && i < right.size && left[i] == right[i])
+        i += 1L
+    val path = ArrayList<String>()
+    var j = i
+    while (j < left.size) {
+        path.add("..");
+        j += 1L
+    }
+    while (i < right.size) {
+        path.add(right[i]);
+        i += 1L
+    }
+    return if (path.size == 0L) "." else path.joinToString("/")
+}
+
+fun windowsName(text: String) {
+    val stem = text.substringBefore(".").uppercaseAscii()
+    val device = (stem.startsWith("COM") || stem.startsWith("LPT")) &&
+        stem.charLength ==
+        4L &&
+        "123456789".contains(stem.getCharAt(3L))
+    ensure(
+        !device &&
+            !(stem in ["CON", "PRN", "AUX", "NUL"]) &&
+            !text.endsWith(" ") &&
+            !text.endsWith(".") &&
+            !text.any { it.code < 32 || "<>:\"|?*".contains(it) },
+        "invalid Windows package filename " + text
+    )
+}
+
+class Deployment(val input: Input, val format: String, val scratch: Path, val next: Path) {
+    val inputs = Inputs()
+    val config: Settings get() = input.config
+    val target: Target get() = input.target
+    val tools = Tools(input.config, inputs)
+    val linuxBase: String get() = "usr/lib/" + config.id
+    val mainName: String get() = config.name + (if (target.os == "windows") ".exe" else "")
+    val mainDest: String get() = joinPath(directory("executable"), mainName)
+    val artifact: String get() = config.displayName + ".app"
+    val root: Path get() = if (format == "app") next.at(artifact) else scratch.at("payload")
+    val sources = LinkedHashMap<String, Path>()
+    val directories = LinkedHashSet<String>()
+    private val explicit = HashSet<String>()
+    private val names = HashMap<String, String>()
+
+    fun directory(kind: String): String {
+        if (kind == "file") return ""
+        if (target.os == "darwin")
+            return when (kind) {
+                case "resource" -> "Contents/Resources"
+                case "executable" -> "Contents/MacOS"
+                else -> "Contents/Frameworks"
+            }
+        ensure(kind != "framework", "framework files require a Darwin target")
+        if (target.os == "linux")
+            return when (kind) {
+                case "resource" -> "usr/share/" + config.id
+                case "executable" -> linuxBase + "/bin"
+                else -> linuxBase + "/lib"
+            }
+        return if (kind == "resource") "resources" else ""
+    }
+    private fun key(name: String): String = if (target.os == "linux")
+        name
+    else
+        name.lowercaseAscii()
+    fun has(name: String): Boolean = names.containsKey(key(name))
+    fun unused(name: String) {
+        ensure(!has(name), "generated package destination conflicts with a payload entry: " + name)
+    }
+    private fun register(name: String, dir: Boolean, declared: Boolean = true) {
+        if (name == "") return
+        if (target.os == "windows") windowsName(baseOf(name))
+        val folded = key(name)
+        if (names.containsKey(folded)) {
+            ensure(
+                names[folded]!! == name,
+                "case-insensitive package destination collision: " + name
+            )
+            ensure(
+                dir && name in directories && (!declared || !(name in explicit)),
+                "duplicate package destination " + name
+            )
+            if (declared) {
+                val _ = explicit.add(name)
+            }
+            return
+        }
+        register(parentOf(name), true, false)
+        names[folded] = name
+        if (dir) {
+            val _ = directories.add(name)
+            if (declared) {
+                val _ = explicit.add(name)
+            }
+            root.at(name).createDirectory()
+        }
+    }
+    fun generated(name: String): Path {
+        unused(name)
+        register(name, false)
+        return root.at(name)
+    }
+    fun link(name: String, linkTarget: String) {
+        if (has(name) &&
+            root.at(name).metadata(false).kind ==
+            FileKind.SymbolicLink &&
+            root.at(name).readSymbolicLink() ==
+            path(linkTarget)
+        )
+            return
+        generated(name).createSymbolicLink(path(linkTarget))
+    }
+    fun add(source: Path, name: String, executable: Boolean = false) {
+        inputs.watch(source)
+        val info = source.metadata(false)
+        when (info.kind) {
+            case FileKind.SymbolicLink -> {
+                ensure(target.os != "windows", "installer payload cannot express symlink " + name)
+                register(name, false)
+                root.at(name).createSymbolicLink(source.readSymbolicLink())
+            }
+
+            case FileKind.Directory -> {
+                val origin = source.absolute().normalizeLexically()
+                var next = Some(root.absolute().normalizeLexically())
+                while (next != None) {
+                    val parent = next!!
+                    ensure(parent != origin, "bundle output overlaps resource directory")
+                    next = parent.parent
+                }
+                register(name, true)
+                for (child in source.children())
+                    add(child, joinPath(name, child.leaf()), executable)
+            }
+
+            case FileKind.Regular -> {
+                register(name, false)
+                val output = root.at(name)
+                val _ = source.copyTo(output)
+                if (target.os != "windows") {
+                    val mode = (info.permissions and 0x1ff) or (if (executable) 0x49 else 0)
+                    if ((output.metadata().permissions and 0x1ff) != mode)
+                        tools.run("chmod", [mode.toString(8), output.decodeUtf8()])
+                }
+                sources[name] = source
+            }
+
+            else -> fail(source.display() + " is not a regular file, directory or symlink")
+        }
+    }
+    fun payload() {
+        root.createDirectory()
+        inputs.watch(executablePath())
+        inputs.watch(config.source)
+        for (dir in config.libraries)
+            inputs.watch(dir)
+        inputs.watch(input.executable)
+        add(input.executable.canonicalize(), mainDest, true)
+        for (item in config.files) {
+            if (item.matches(target)) {
+                add(
+                    item.source,
+                    joinPath(directory(item.kind), item.dest),
+                    item.kind == "executable"
+                )
+                if (item.entitlements != None) inputs.watch(item.entitlements!!)
+            }
+        }
+    }
+}

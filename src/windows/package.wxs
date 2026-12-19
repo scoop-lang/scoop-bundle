@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+<Package Name="@name@" Manufacturer="@publisher@" Version="@version@" UpgradeCode="@upgrade@" Scope="@scope@" Language="1033" Codepage="65001" InstallerVersion="500">
+  <SummaryInformation Codepage="1252" Description="@identifier@ @version@" Manufacturer="scoop-bundle" Comments="Installs @identifier@." />
+  <MediaTemplate EmbedCab="yes" />
+  <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of this application is already installed." />
+  <Property Id="BUNDLE_EXISTING_INSTALLER" Secure="yes"><RegistrySearch Id="ExistingInstaller" Root="@hive@" Key="@key@" Name="Installer" Type="raw" Bitness="always64" /></Property>
+  <Property Id="BUNDLE_OTHER_SCOPE" Secure="yes"><RegistrySearch Id="OtherScope" Root="@other@" Key="@key@" Name="Installer" Type="raw" Bitness="always64" /></Property>
+  <Property Id="INSTALLFOLDER" Secure="yes"><RegistrySearch Id="ExistingDirectory" Root="@hive@" Key="@key@" Name="InstallDir" Type="raw" Bitness="always64" /></Property>
+  <Launch Condition="Installed OR NOT BUNDLE_OTHER_SCOPE" Message="Uninstall the existing installation before changing its installation scope." />
+  <Launch Condition="Installed OR NOT BUNDLE_EXISTING_INSTALLER OR BUNDLE_EXISTING_INSTALLER = &quot;msi&quot;" Message="Uninstall the existing installation before changing its installer format." />
+  <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+  <UI>
+    <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2" Condition="NOT Installed" />
+    <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" />
+  </UI>
+@contents@
+  <Component Id="InstallationOwner" Guid="@owner@" Directory="INSTALLFOLDER" Bitness="always64">
+    <RegistryKey Root="@hive@" Key="@key@">
+      <RegistryValue Name="Installer" Type="string" Value="msi" KeyPath="yes" />
+      <RegistryValue Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
+      <RegistryValue Name="ProductCode" Type="string" Value="[ProductCode]" />
+      <RegistryValue Name="Version" Type="string" Value="[ProductVersion]" />
+    </RegistryKey>
+  </Component>
+  <Feature Id="Application" Level="1">
+    <ComponentRef Id="InstallationOwner" />
+@components@
+  </Feature>
+</Package>
+</Wix>

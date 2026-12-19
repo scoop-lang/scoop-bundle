@@ -1,0 +1,209 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.platform.fs.*
+import scoop.text.*
+
+struct Dylib(val name: String, val weak: Boolean)
+
+class MachImage(val source: Path, val dest: String, val kind: Long, val universal: Boolean) {
+    val loads = ArrayList<Dylib>()
+    val rpaths = ArrayList<String>()
+    var signed = false
+    var minimum = 0L
+    val changes = LinkedHashMap<String, String>()
+}
+
+private fun machSlice(b: Binary, cpu: Long, arch: String): Long {
+    val magic = b.big(0L)
+    if (magic == 0xcffaedfeL) return 0L
+    ensure(magic == 0xcafebabeL || magic == 0xcafebabfL, b.label + " is not a 64-bit Mach-O")
+    val stride = if (magic == 0xcafebabeL) 20L else 32L
+    var i = 0L
+    while (i < b.big(4L)) {
+        val row = 8L + i * stride
+        if (b.big(row) == cpu) {
+            if (stride == 32L) ensure(b.big(row + 8L) == 0L, "Mach-O slice offset too large")
+            return b.big(row + (if (stride == 20L) 8L else 12L))
+        }
+        i += 1L
+    }
+    fail(b.label + " has no " + arch + " Mach-O slice")
+}
+
+private fun machString(b: Binary, at: Long, length: Long): String {
+    val start = b.u32(at + 8L)
+    ensure(start >= 12L && start < length, "invalid Mach-O command string")
+    return b.cString(at + start, at + length)
+}
+
+fun inspectMach(source: Path, dest: String, arch: String): MachImage? {
+    val header = source.header(4L)
+    if (header.size !=
+        4L ||
+        !(
+            header.big(0L) in
+                [0xcffaedfeL, 0xfeedfacfL, 0xfeedfaceL, 0xcefaedfeL, 0xcafebabeL, 0xcafebabfL]
+        )
+    )
+        return None
+    val b = Binary(source.readAllBytes(), source.display())
+    val cpu = if (arch == "aarch64") 0x0100000cL else 0x01000007L
+    val base = machSlice(b, cpu, arch)
+    ensure(
+        b.u32(base) == 0xfeedfacfL && b.u32(base + 4L) == cpu,
+        b.label + " has the wrong machine architecture"
+    )
+    val kind = b.u32(base + 12L)
+    ensure(kind in [2L, 6L, 8L], b.label + " is not a linked Mach-O image")
+    val image = MachImage(source, dest, kind, base != 0L)
+    var pos = base + 32L
+    val end = pos + b.u32(base + 20L)
+    ensure(end <= b.size, "truncated Mach-O load commands")
+    var remaining = b.u32(base + 16L)
+    while (remaining > 0L) {
+        val cmd = b.u32(pos) and 0x7fffffffL
+        val length = b.u32(pos + 4L)
+        ensure(length >= 8L && pos + length <= end, "invalid Mach-O load command")
+        if (cmd == 0x32L || cmd == 0x24L) {
+            if (cmd == 0x32L) ensure(b.u32(pos + 8L) == 1L, b.label + " is not built for macOS")
+            val version = b.u32(pos + (if (cmd == 0x32L) 12L else 8L))
+            if (version > image.minimum) image.minimum = version
+        } else if (cmd in [0xcL, 0x18L, 0x1fL, 0x20L, 0x23L]) {
+            image.loads.add(Dylib(machString(b, pos, length), cmd == 0x18L))
+        } else if (cmd == 0x1cL)
+            image.rpaths.add(machString(b, pos, length))
+        else if (cmd == 0x1dL) image.signed = true
+        remaining -= 1L
+        pos += length
+    }
+    return Some(image)
+}
+
+private fun expandMach(text: String, loader: Path, exe: Path): Path? {
+    if (text == "@loader_path") return Some(loader)
+    if (text == "@executable_path") return Some(exe)
+    if (text.startsWith("@loader_path/")) return Some(loader.at(text.substringAfter("/")))
+    if (text.startsWith("@executable_path/")) return Some(exe.at(text.substringAfter("/")))
+    if (text.startsWith("@")) return None
+    return Some(loader.at(text))
+}
+
+private fun Deployment.resolveMach(
+    image: MachImage,
+    main: MachImage,
+    load: Dylib,
+    known: List<MachImage>
+): String? {
+    val name = load.name
+    val basename = baseOf(name)
+    val matches = known.filter { it.kind == 6L && it.source.leaf() == basename }
+    ensure(
+        matches.map { it.source.canonicalize() }.distinct().size <= 1L,
+        "ambiguous private dependency " + name
+    )
+    if (matches.size > 0L) return Some(matches[0L].dest)
+    val exe = input.executable.dir()
+    val loader = image.source.dir()
+    val suffix = if (name.startsWith("@rpath/")) name.substringAfter("/") else name
+    val candidates = ArrayList<Path>()
+    for (dir in config.libraries) {
+        candidates.add(dir.at(suffix.trimStart { it == '/' }))
+        candidates.add(dir.at(basename))
+        val fw = suffix.indexOf(".framework/")
+        if (fw >= 0L)
+            candidates.add(dir.at(suffix.substring(suffix.substring(0L, fw).lastIndexOf("/") + 1L)))
+    }
+    if (name.startsWith("@rpath/")) {
+        for (owner in [image, main]) {
+            for (rpath in owner.rpaths) {
+                val dir = expandMach(rpath, owner.source.dir(), exe)
+                if (dir != None) candidates.add(dir!!.at(suffix))
+            }
+        }
+    } else {
+        val file = expandMach(name, loader, exe)
+        if (file != None) candidates.add(file!!)
+    }
+    for (candidate in candidates) {
+        inputs.watch(candidate)
+        if (!candidate.isFile()) continue
+        val resolved = candidate.canonicalize()
+        inputs.watch(resolved)
+        ensure(
+            !resolved.leaf().endsWith(".tbd"),
+            "link stub, not a runtime library: " + resolved.display()
+        )
+        for ((dest, file) in sources)
+            if (file.canonicalize() == resolved) return Some(dest)
+        var root = resolved.dir()
+        while (root.parent != None && !root.leaf().endsWith(".framework"))
+            root = root.dir()
+        if (root.parent != None) {
+            val dest = "Contents/Frameworks/" + root.leaf()
+            add(root, dest)
+            return Some(dest + resolved.decodeUtf8().substring(root.decodeUtf8().charLength))
+        }
+        val dest = "Contents/Frameworks/" + resolved.leaf()
+        add(resolved, dest)
+        return Some(dest)
+    }
+    if (load.weak) return None
+    fail(
+        image.source.display() +
+            ": missing private dependency " +
+            name +
+            "; use library-search-paths or a file mapping"
+    )
+}
+
+fun Deployment.collectMach(): List<MachImage> {
+    val found = ArrayList<MachImage>()
+    val scanned = HashSet<String>()
+    var index = 0L
+    while (true) {
+        for ((dest, file) in sources) {
+            if (!scanned.add(dest)) continue
+            val image = inspectMach(file, dest, target.arch)
+            when (image) {
+                case Some(val code) -> found.add(code)
+                case None -> Unit
+            }
+        }
+        if (index >= found.size) break
+        val main = found.find { it.dest == mainDest && it.kind == 2L } ?:
+            fail("main executable is not a compatible Mach-O executable image")
+        val image = found[index]
+        for (load in image.loads) {
+            if (load.name.startsWith("/System/Library/") || load.name.startsWith("/usr/lib/"))
+                continue
+            val targetName = resolveMach(image, main, load, found)
+            if (targetName != None) image.changes[load.name] = targetName!!
+        }
+        index += 1L
+    }
+    ensure(found.size > 0L, "main executable is not a compatible Mach-O executable image")
+    return found
+}
+
+fun Deployment.relocateMach(image: MachImage) {
+    val staged = root.at(image.dest).decodeUtf8()
+    if (image.universal) {
+        val arch = if (target.arch == "aarch64") "arm64" else "x86_64"
+        tools.run("lipo", ["-thin", arch, staged, "-output", staged])
+    }
+    val args = ArrayList<String>()
+    val folder = parentOf(image.dest)
+    for ((name, to) in image.changes)
+        args.addAll(["-change", name, "@loader_path/" + relative(folder, to)])
+    for (rpath in image.rpaths.distinct())
+        args.addAll(["-delete_rpath", rpath])
+    if (image.kind == 6L)
+        args.addAll(["-id", "@rpath/" + relative("Contents/Frameworks", image.dest)])
+    if (image.kind == 6L || image.changes.size > 0L)
+        args.addAll(["-add_rpath", "@loader_path/" + relative(folder, "Contents/Frameworks")])
+    if (args.size > 0L) {
+        args.add(staged)
+        tools.run("install_name_tool", args)
+    }
+}

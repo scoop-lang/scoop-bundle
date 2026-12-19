@@ -1,0 +1,77 @@
+package scoop.bundle
+
+import scoop.cli.*
+import scoop.collections.*
+import scoop.text.*
+
+struct Options(
+    @CliArgument(
+        position = 0L,
+        valueName = "CONE",
+        help = "Cone directory or Cone.toml"
+    ) val root: String?,
+    @CliOption(names = ["--package", "-p"], valueName = "GROUP:NAME") val member: String?,
+    @CliOption(
+        names = ["--executable"],
+        help = "Package an already linked executable"
+    ) val executable: String?,
+    @CliOption(names = ["--config"], help = "External [bundle] TOML file") val config: String?,
+    @CliOption(
+        names = ["--format"],
+        help = "app, deb, rpm, appimage, nsis or msi (repeatable)"
+    ) val formats: Array<String> = [],
+    @CliOption(names = ["--profile"], help = "debug or release (default)") val profile: String?,
+    @CliOption(names = ["--target"]) val target: String?,
+    @CliOption(names = ["--macos-deployment-target"]) val deployment: String?,
+    @CliOption(names = ["--target-dir"]) val targetDir: String?,
+    @CliOption(names = ["--output-dir"]) val outputDir: String?,
+    @CliOption(names = ["--scoop"]) val driver: String?,
+    @CliOption(names = ["--package-manager"]) val pm: String?,
+    @CliOption(names = ["--sysroot"]) val sysroot: String?,
+    @CliFlag(names = ["--locked"]) val locked: Boolean = false,
+    @CliFlag(names = ["--offline"]) val offline: Boolean = false,
+    @CliFlag(names = ["--frozen"]) val frozen: Boolean = false,
+    @CliOption(names = ["--jobs", "-j"]) val jobs: Int?,
+    @CliFlag(
+        names = ["--force"],
+        help = "Repackage and sign even on cache hits"
+    ) val force: Boolean = false,
+    @CliOption(names = ["--message-format"], help = "human or json") val messages: String = "human"
+) {
+    @GenerateWith("scoop.cli", ["CliArguments<Options>"])
+    companion object : CliArguments<Options>
+    fun validate() {
+        if (messages != "json" && messages != "human")
+            usage("--message-format requires human or json")
+        if ((jobs ?: 1) < 1) usage("--jobs must be positive")
+        if (profile != None && profile != Some("debug") && profile != Some("release"))
+            usage("--profile requires debug or release")
+        if (executable != None) {
+            if (target == None || config == None)
+                usage("--executable requires --target and --config")
+            if (root !=
+                None ||
+                member !=
+                None ||
+                deployment !=
+                None ||
+                profile !=
+                None ||
+                driver !=
+                None ||
+                pm !=
+                None ||
+                sysroot !=
+                None ||
+                jobs !=
+                None ||
+                locked ||
+                offline ||
+                frozen
+            )
+                usage("--executable conflicts with project options")
+        }
+    }
+}
+
+fun usage(detail: String): Nothing = throw CliParseException("", detail)

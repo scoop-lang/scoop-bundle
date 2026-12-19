@@ -1,0 +1,172 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.platform.fs.*
+import scoop.text.*
+
+class PeImage(val source: Path, val dest: String, val library: Boolean, val executable: Boolean) {
+    val imports = LinkedHashMap<String, String>()
+    fun add(name: String) {
+        ensure(
+            name != "" && !name.any { it.code < 32 || it in ['/', '\\', ':'] },
+            "invalid PE import " + name
+        )
+        imports[name.lowercaseAscii()] = name
+    }
+}
+
+// PE directory addresses refer to the image in memory, not to file offsets.
+private class PeDirectories(val b: Binary, val coff: Long) {
+    private val optional = coff + 20L
+    private val end = optional + b.u16(coff + 16L)
+    private val count = b.u16(coff + 2L)
+    private val directoryCount = b.u32(optional + 108L)
+    init {
+        ensure(
+            b.u16(coff) == 0x8664L && b.u16(optional) == 0x20bL,
+            "not an x86_64 PE image: " + b.label
+        )
+        ensure(optional + 112L + directoryCount * 8L <= end, "invalid PE data directories")
+        b.requireRange(end, count * 40L)
+    }
+
+    private fun offset(rva: Long): Long {
+        if (rva >= 0L && rva < b.u32(optional + 60L)) return rva
+        var section = end
+        while (section < end + count * 40L) {
+            val relative = rva - b.u32(section + 12L)
+            if (relative >= 0L && relative < b.u32(section + 16L))
+                return b.u32(section + 20L) + relative
+            section += 40L
+        }
+        fail("invalid PE image address in " + b.label)
+    }
+
+    fun collect(pe: PeImage, index: Long) {
+        if (index >= directoryCount) return
+        val directory = optional + 112L + 8L * index
+        val rva = b.u32(directory)
+        val size = b.u32(directory + 4L)
+        if (rva == 0L || size == 0L) return
+        val start = offset(rva)
+        b.requireRange(start, size)
+        if (index == 0L) {
+            // Forwarded exports use DLL.symbol or DLL.#ordinal.
+            ensure(size >= 40L, "truncated PE export directory")
+            val functions = b.u32(start + 20L)
+            val entries = offset(b.u32(start + 28L))
+            b.requireRange(entries, functions * 4L)
+            var i = 0L
+            while (i < functions) {
+                val address = b.u32(entries + i * 4L)
+                if (address >= rva && address < rva + size) {
+                    val forward = b.cString(offset(address), b.size)
+                    val dot = forward.lastIndexOf(".")
+                    ensure(dot > 0L, "invalid forwarded PE export " + forward)
+                    val dll = forward.substring(0L, dot)
+                    pe.add(if (dll.lowercaseAscii().endsWith(".dll")) dll else dll + ".dll")
+                }
+                i += 1L
+            }
+            return
+        }
+        val delay = index == 13L
+        val width = if (delay) 32L else 20L
+        var cursor = start
+        while (cursor + width <= start + size) {
+            var name = b.u32(cursor + (if (delay) 4L else 12L))
+            if (name == 0L) {
+                var at = cursor
+                while (at < cursor + width) {
+                    ensure(b.u32(at) == 0L, "missing PE import name")
+                    at += 4L
+                }
+                return
+            }
+            if (delay && b.u32(cursor) % 2L == 0L) name -= b.u64(optional + 24L)
+            pe.add(b.cString(offset(name), b.size))
+            cursor += width
+        }
+        fail("unterminated import directory in " + b.label)
+    }
+}
+
+fun inspectPe(source: Path, dest: String): PeImage? {
+    val head = source.header(64L)
+    if (head.size < 64L || head.u16(0L) != 0x5a4dL) return None
+    val pe = head.u32(60L)
+    val b = Binary(source.readAllBytes(), source.display())
+    if (pe + 4L > b.size || b.u32(pe) != 0x4550L) return None
+    val directories = PeDirectories(b, pe + 4L)
+    val library = (b.u16(pe + 22L) and 0x2000L) != 0L
+    val code = PeImage(source, dest, library, !library && b.u32(pe + 40L) != 0L)
+    for (kind in [1L, 13L, 0L])
+        directories.collect(code, kind)
+    return Some(code)
+}
+
+fun vcRuntime(name: String): Boolean {
+    val key = name.lowercaseAscii()
+    return ["vcruntime", "msvcp", "concrt", "vcomp"].any { key.startsWith(it) } ||
+        (key.startsWith("msvcr") && key != "msvcrt.dll")
+}
+
+fun Deployment.collectPe(): List<PeImage> {
+    val system = path(envText("SystemRoot") ?: fail("SystemRoot is required to locate system DLLs"))
+        .at("System32")
+    val code = ArrayList<PeImage>()
+    for ((dest, file) in sources) {
+        val pe = inspectPe(file, dest)
+        when (pe) {
+            case Some(val image) -> code.add(image)
+            case None -> Unit
+        }
+    }
+    ensure(
+        code.any { it.dest == mainDest && it.executable },
+        "main input is not an x86_64 PE executable"
+    )
+    var index = 0L
+    while (index < code.size) {
+        val pe = code[index]
+        index += 1L
+        for ((lower, name) in pe.imports) {
+            val vc = vcRuntime(lower)
+            if (vc) {
+                val mode = config.windows.string("vc-runtime") ?:
+                    fail("set bundle.windows.vc-runtime to system or app-local")
+                if (mode == "system") continue
+            } else {
+                if (lower.startsWith("api-ms-") || lower.startsWith("ext-ms-")) continue
+                val file = system.at(name)
+                inputs.watch(file)
+                if (file.isFile()) continue
+            }
+            val dest = joinPath(parentOf(pe.dest), name)
+            val found = code
+                .filter {
+                    it.source.leaf().lowercaseAscii() ==
+                        lower ||
+                        baseOf(it.dest).lowercaseAscii() ==
+                        lower
+                }
+            val origins = found.map { it.source.canonicalize() }.distinct()
+            ensure(origins.size <= 1L, "ambiguous private DLL " + name)
+            if (found.any { it.dest.lowercaseAscii() == dest.lowercaseAscii() }) continue
+            val candidates = config.libraries.map { it.at(name) }.toMutableList()
+            if (!vc) candidates.add(pe.source.dir().at(name))
+            val file = origins.firstOrNone() ?:
+                candidates
+                    .find {
+                        inputs.watch(it);
+                        it.isFile()
+                    } ?:
+                fail("missing private DLL " + name + " for " + pe.dest)
+            val dll = inspectPe(file, dest) ?: fail(name + " is not a PE DLL")
+            ensure(dll.library, name + " is not a PE DLL")
+            add(file, dest)
+            code.add(dll)
+        }
+    }
+    return code
+}

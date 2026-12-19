@@ -1,0 +1,189 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.json.*
+import scoop.platform.env.*
+import scoop.platform.fs.*
+import scoop.text.*
+import scoop.toml.*
+
+struct Input(
+    val config: Settings,
+    val executable: Path,
+    val target: Target,
+    val profile: String,
+    val output: Path,
+    val resources: List<Path>
+) {
+    fun formats(selected: Array<String>): List<String> {
+        val formats = if (selected.size > 0L)
+            selected.toList()
+        else
+            config.data.table(target.section).strings("formats")
+        if (formats.size > 0L) return formats.distinct()
+        return [
+            when (target.os) {
+                case "linux" -> "deb"
+                case "windows" -> "nsis"
+                else -> "app"
+            }
+        ]
+    }
+}
+
+private fun Options.outputRoot(dir: Path): Path = when (outputDir) {
+    case Some(val custom) -> path(custom).absolute()
+    case None -> dir.at("bundle")
+}
+
+private fun external(file: Path): TomlValue {
+    val doc = Toml.parse(file.readText()).root
+    doc.fields("config", tables = "bundle")
+    return doc["bundle"] ?: fail("missing [bundle] in " + file.display())
+}
+
+private fun selectedConfig(options: Options, member: JsonValue, manifest: Path): (TomlValue, Path) {
+    if (options.config != None) {
+        val file = path(options.config!!).absolute()
+        return (external(file), file)
+    }
+    val entry = member.field("tool")["bundle"] ?:
+        fail(manifest.display() + ": missing [tool.bundle] configuration")
+    val table = Toml.parse(entry.text("toml")).root
+    if ("config" in table.keys()) {
+        ensure(table.size == 1L, "tool.bundle.config cannot be combined with inline fields")
+        val file = manifest.dir().at(table.required("config"))
+        return (external(file), file)
+    }
+    return (table, manifest)
+}
+
+fun ArrayList<String>.option(flag: String, value: String?) {
+    if (value != None) {
+        add(flag)
+        add(value!!)
+    }
+}
+
+private fun Options.driverOptions(): ArrayList<String> {
+    val args = ArrayList<String>()
+    val root = sysroot ?: (envText("SCOOP_SYSROOT") ?: "")
+    if (root != "") args.option("--sysroot", Some(path(root).absolute().decodeUtf8()))
+    args.option("--package-manager", pm)
+    return args
+}
+
+private fun selectMember(result: JsonValue): JsonValue {
+    val protocol = result.field("format").asLong()
+    ensure(
+        protocol == 19L,
+        f"scoop-bundle requires PM members protocol 19, got ${
+            protocol
+        }; update the paired Scoop tools"
+    )
+    val members = result.field("members").elements().filter { it.field("selected").asBoolean() }
+    ensure(members.size == 1L, "bundle requires exactly one selected Cone; use -p group:name")
+    val selected = members[0L]
+    ensure(selected.text("kind") == "executable", "bundle requires an executable Cone")
+    return selected
+}
+
+private fun Options.buildArgs(manifest: Path, dir: Path, mode: String): List<String> {
+    val args = driverOptions()
+    args
+        .addAll(
+            [
+                "build",
+                manifest.decodeUtf8(),
+                "--profile",
+                mode,
+                "--result-json",
+                "--target-dir",
+                dir.decodeUtf8()
+            ]
+        )
+    args.option("-p", member)
+    args.option("--macos-deployment-target", deployment)
+    args.option("--target", target)
+    if (locked) args.add("--locked")
+    if (frozen) args.add("--frozen")
+    if (offline) args.add("--offline")
+    args.option("-j", jobs?.toString())
+    return args
+}
+
+fun prepare(options: Options): Input {
+    if (options.executable != None) {
+        val file = path(options.config!!).absolute()
+        val config = settings(external(file), file)
+        val target = targetFor(options.target!!)
+        target.requireHost()
+        return Input(
+            config,
+            path(options.executable!!).absolute(),
+            target,
+            "prebuilt",
+            options.outputRoot(path(options.targetDir ?: "target").absolute()),
+            []
+        )
+    }
+    val defaultDriver = if (host == "windows") "sco.exe" else "scoop"
+    val driver = path(options.driver ?: (envText("SCOOP_DRIVER") ?: defaultDriver))
+    val args = options.driverOptions()
+    args.addAll(["pm", "--diagnostic-format", "human", "members", "--json"])
+    if (options.root != None) args.add(options.root!!)
+    args.option("-p", options.member)
+    val members = Json.parse(runTool(driver, args, true))
+    val member = selectMember(members)
+    val coordinate = member.text("coordinate").split(":")
+    ensure(coordinate.size == 3L, "invalid PM member coordinate")
+    val manifest = member.field("manifest").pathValue()
+    val(data, file) = selectedConfig(options, member, manifest)
+    val config = settings(
+        data,
+        file,
+        Some(coordinate[1L]),
+        Some(coordinate[2L]),
+        member.field("metadata"),
+        options.deployment
+    )
+    val mode = options.profile ?: "release"
+    val dir = when (options.targetDir) {
+        case Some(val value) -> path(value).absolute()
+        case None -> members.field("root").pathValue().at("target")
+    }
+    val output = try {
+        runTool(driver, options.buildArgs(manifest, dir, mode), true)
+    } catch (error: BundleError) {
+        fail("Scoop build failed; no bundle was generated: " + error.detail)
+    }
+    val record = Json.parse(output)
+    val reported = record.field("root").field("coordinate")
+    ensure(
+        record.text("kind") ==
+            "executable" &&
+            reported.text("group") ==
+            coordinate[0L] &&
+            reported.text("name") ==
+            coordinate[1L] &&
+            reported.text("version") ==
+            coordinate[2L],
+        "Scoop build did not return the selected executable record"
+    )
+    val target = targetFor(record.text("target"))
+    target.requireHost()
+    ensure(record.text("profile") == mode, "build profile does not match the request")
+    val resources = ArrayList<Path>()
+    for (item in record.field("native_outputs").elements()) {
+        for (resource in item.field("resources").elements())
+            resources.add(resource.pathValue())
+    }
+    return Input(
+        config,
+        record.field("output").pathValue(),
+        target,
+        mode,
+        options.outputRoot(dir),
+        resources.distinct().sortedBy { it.display() }
+    )
+}

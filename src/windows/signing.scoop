@@ -1,0 +1,70 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.platform.fs.*
+import scoop.text.*
+
+private class Certificate(config: Settings) {
+    private val options = config.windows.table("signing")
+    val timestamp = options.required("timestamp-url")
+    val fingerprint = options
+        .required("certificate-thumbprint")
+        .filter { it.code > 32 }
+        .joinToString("")
+    val machine = options.string("certificate-store") == Some("local-machine")
+    init {
+        ensure(
+            fingerprint.charLength ==
+                40L &&
+                fingerprint.all { digit(it) || "abcdefABCDEF".contains(it) },
+            "certificate-thumbprint must be a 40-digit certificate thumbprint"
+        )
+        ensure(
+            (timestamp.startsWith("https://") || timestamp.startsWith("http://")) &&
+                !timestamp.any { it.code <= 32 || it == '"' },
+            "timestamp-url must be an HTTP(S) URL"
+        )
+    }
+}
+
+fun Installer.sign(file: Path) {
+    val cert = Certificate(config)
+    val args = [
+        "sign",
+        "/fd",
+        "SHA256",
+        "/td",
+        "SHA256",
+        "/s",
+        "My",
+        "/sha1",
+        cert.fingerprint,
+        "/tr",
+        cert.timestamp
+    ]
+        .toMutableList()
+    if (cert.machine) args.add("/sm")
+    args.add(file.winPath())
+    d.tools.run("signtool", args)
+    d.tools.run("signtool", ["verify", "/pa", "/all", file.winPath()])
+}
+
+fun Installer.uninstallerEnvironment(): Map<String, String> {
+    val env = HashMap<String, String>()
+    if (!signing) return env
+    val cert = Certificate(config)
+    val script = d.scratch.at("sign-uninstaller.cmd")
+    val flag = if (cert.machine) "/sm " else ""
+    script
+        .writeText(
+            "@echo off\r\nsetlocal DisableDelayedExpansion\r\n\"%SCOOP_BUNDLE_SIGNTOOL%\" sign /fd SHA256 /td SHA256 /s My /sha1 " +
+                cert.fingerprint +
+                " /tr \"%SCOOP_BUNDLE_TIMESTAMP%\" " +
+                flag +
+                "\"%~1\"\r\nif errorlevel 1 exit /b 1\r\n\"%SCOOP_BUNDLE_SIGNTOOL%\" verify /pa /all \"%~1\"\r\nexit /b %errorlevel%\r\n"
+        )
+    env["SCOOP_BUNDLE_SIGN_SCRIPT"] = script.winPath()
+    env["SCOOP_BUNDLE_SIGNTOOL"] = d.tools.get("signtool").winPath()
+    env["SCOOP_BUNDLE_TIMESTAMP"] = cert.timestamp
+    return env
+}

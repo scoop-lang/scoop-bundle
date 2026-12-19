@@ -1,0 +1,160 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.compiler.includeStr
+import scoop.platform.fs.*
+import scoop.text.*
+
+private fun literal(value: String): String = value
+    .replace("$", "${U+24}")
+    .replace("\"", "$\\\"")
+    .replace("\r", "$\\r")
+    .replace("\n", "$\\n")
+    .replace("\t", "$\\t")
+
+private fun escaped(value: String): String = literal(value.replace("$", "$$"))
+
+private fun quoted(value: String): String = "\"" + escaped(value) + "\""
+
+private fun rawFile(value: String): String = "\"" + literal(value) + "\""
+
+private fun installed(name: String): String = "\"$INSTDIR\\" +
+    escaped(name.replace("/", "\\")) +
+    "\""
+
+private fun Installer.shortcuts(): List<String> {
+    val paths = ArrayList<String>()
+    val shortcut = escaped(config.displayName) + ".lnk"
+    if (start) paths.add("\"$SMPROGRAMS\\" + id + "\\" + shortcut + "\"")
+    if (desktop) paths.add("\"$DESKTOP\\" + shortcut + "\"")
+    return paths
+}
+
+private fun Installer.installFiles(): String {
+    val lines = ArrayList<String>()
+    for (dir in directories)
+        lines.add("  CreateDirectory " + installed(dir))
+    for (file in files) {
+        lines.add("  SetOutPath " + installed(parentOf(file)))
+        lines.add("  ClearErrors")
+        lines
+            .add(
+                "  File " +
+                    quoted("/oname=" + baseOf(file)) +
+                    " " +
+                    rawFile(d.root.at(file).winPath())
+            )
+        lines.add("  ${If} ${Errors}\n    SetErrorLevel 1\n    Abort\n  ${EndIf}")
+    }
+    return lines.joinToString("\n")
+}
+
+private fun Installer.installShortcuts(): String {
+    val lines = ArrayList<String>()
+    if (start) lines.add("  CreateDirectory \"$SMPROGRAMS\\" + id + "\"")
+    val args = if (icon) " \"\" " + installed(iconFile) + " 0" else ""
+    for (path in shortcuts()) {
+        lines.add("  CreateShortcut " + path + " " + installed(d.mainName) + args)
+        lines.add("  Push " + path)
+        lines
+            .add(
+                "  Call SetShortcutIdentity\n  Pop $R0\n  ${If} $R0 < 0\n    DetailPrint \"Could not set shortcut identity: $R0\"\n    SetErrorLevel 1\n    Abort\n  ${EndIf}"
+            )
+    }
+    if (notify) {
+        val clsid = notificationClass(id)
+        val app = "  WriteRegStr " + hive + " \"Software\\Classes\\AppUserModelId\\" + id + "\" "
+        lines.add(app + "\"DisplayName\" " + quoted(config.displayName))
+        lines.add(app + "\"CustomActivator\" " + quoted(clsid))
+        lines
+            .add(
+                "  WriteRegStr " +
+                    hive +
+                    " \"Software\\Classes\\CLSID\\" +
+                    clsid +
+                    "\\LocalServer32\" \"\" '$\\\"$INSTDIR\\" +
+                    escaped(d.mainName) +
+                    "$\\\" -Embedding'"
+            )
+        if (icon) lines.add(app + "\"IconUri\" " + installed(iconFile))
+    }
+    return lines.joinToString("\n")
+}
+
+private fun Installer.removeFiles(): String {
+    val lines = ArrayList<String>()
+    if (notify) {
+        lines.add("  DeleteRegKey " + hive + " \"Software\\Classes\\AppUserModelId\\" + id + "\"")
+        lines
+            .add(
+                "  DeleteRegKey " +
+                    hive +
+                    " \"Software\\Classes\\CLSID\\" +
+                    notificationClass(id) +
+                    "\""
+            )
+    }
+    var index = 0L
+    for (file in files) {
+        val label = "file_removed_" + index.toString()
+        lines.add("  IfFileExists " + installed(file) + " 0 " + label)
+        lines.add("  ClearErrors\n  Delete " + installed(file))
+        lines.add("  ${If} ${Errors}\n    SetErrorLevel 1\n    Abort\n  ${EndIf}\n" + label + ":")
+        index += 1L
+    }
+    for (path in shortcuts())
+        lines.add("  Delete " + path)
+    if (start) lines.add("  RMDir \"$SMPROGRAMS\\" + id + "\"")
+    lines.add("  Delete \"$INSTDIR\\uninstall.exe\"")
+    for (dir in directories.reversed())
+        lines.add("  RMDir " + installed(dir))
+    return lines.joinToString("\n")
+}
+
+fun Installer.nsisScript(): String {
+    val values = HashMap<String, String>()
+    val publisher = config.meta("publisher") ?: ""
+    values["name"] = quoted(config.displayName)
+    values["out"] = rawFile(output.winPath())
+    values["level"] = if (user) "user" else "admin"
+    values["base"] = if (user) "$LOCALAPPDATA\\Programs" else "$PROGRAMFILES64"
+    values["id"] = id
+    values["hive"] = hive
+    values["key"] = quoted(key)
+    values["version"] = version
+    values["version_name"] = rawFile(config.displayName)
+    values["display_version"] = quoted(config.version)
+    values["publisher"] = rawFile(publisher)
+    values["company"] = quoted(publisher)
+    values["shell"] = if (user) "current" else "all"
+    values["other"] = other
+    values["install"] = installFiles()
+    values["uninstall_key"] = quoted(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" + id
+    )
+    values["icon"] = escaped(if (icon) iconFile else d.mainName)
+    values["shortcuts"] = installShortcuts()
+    values["remove"] = removeFiles()
+    var extra = ""
+    if (icon) {
+        val file = rawFile(d.root.at(iconFile).winPath())
+        extra += "Icon " + file + "\nUninstallIcon " + file + "\n"
+    }
+    if (signing) extra += "!uninstfinalize '\"\"%SCOOP_BUNDLE_SIGN_SCRIPT%\" \"%1\"\"' = 0\n"
+    if (notify) extra += "!define BUNDLE_NOTIFICATIONS \"" + notificationClass(id) + "\"\n"
+    if (start || desktop) extra += includeStr("shortcut.nsh").replace("@SCOOP_APPID@", quoted(id))
+    values["extra"] = extra
+    return render(includeStr("setup.nsi"), values)
+}
+
+fun Installer.buildNsis() {
+    val script = d.scratch.at("installer.nsi")
+    script.writeText(nsisScript())
+    d
+        .tools
+        .run(
+            "makensis",
+            ["/V2", "/INPUTCHARSET", "UTF8", script.winPath()],
+            variables = uninstallerEnvironment()
+        )
+}

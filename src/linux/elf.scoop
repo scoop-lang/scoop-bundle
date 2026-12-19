@@ -1,0 +1,274 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.platform.fs.*
+import scoop.text.*
+import scoop.toml.*
+
+fun Target.interpreter(): String {
+    if (abi == "musl") return "/lib/ld-musl-" + arch + ".so.1"
+    return if (arch == "aarch64") "/lib/ld-linux-aarch64.so.1" else "/lib64/ld-linux-x86-64.so.2"
+}
+
+fun Target.muslLib(name: String): Boolean = abi ==
+    "musl" &&
+    (name == "libc.so" || name == "libc.musl-" + arch + ".so.1")
+
+fun Target.systemElf(name: String): Boolean = name ==
+    baseOf(interpreter()) ||
+    muslLib(name) ||
+    (
+        abi ==
+            "gnu" &&
+            name in
+            [
+                "libc.so.6",
+                "libm.so.6",
+                "libpthread.so.0",
+                "libdl.so.2",
+                "librt.so.1",
+                "libresolv.so.2",
+                "libutil.so.1"
+            ]
+    )
+
+class ElfImage(val source: Path, val dest: String, val entry: Long) {
+    val libraries = ArrayList<String>()
+    val paths = ArrayList<String>()
+    val changes = LinkedHashMap<String, String>()
+    var soname: String? = None
+    var dynamic = false
+    val libraryName: String get() = baseOf(soname ?: dest)
+}
+
+fun elfMachine(header: Binary, target: Target) {
+    val machine = if (target.arch == "aarch64") 183L else 62L
+    ensure(
+        header.big(0L) ==
+            0x7f454c46L &&
+            header.byteAt(4L) ==
+            2L &&
+            header.byteAt(5L) ==
+            1L &&
+            header.u16(18L) ==
+            machine,
+        header.label + ": expected a little-endian 64-bit " + target.arch + " ELF image"
+    )
+}
+
+struct Segment(val address: Long, val offset: Long, val size: Long)
+
+fun inspectElf(file: Path, dest: String, target: Target): ElfImage? {
+    val header = file.header(20L)
+    if (header.size < 4L || header.big(0L) != 0x7f454c46L) return None
+    elfMachine(header, target)
+    val b = Binary(file.readAllBytes(), file.display())
+    ensure(b.u16(16L) in [2L, 3L], b.label + " is not a linked ELF image")
+    val image = ElfImage(file, dest, b.u64(24L))
+    val start = b.u64(32L)
+    val stride = b.u16(54L)
+    val count = b.u16(56L)
+    b.requireRange(start, stride * count)
+    ensure(stride >= 56L || count == 0L, "invalid ELF program header")
+    val segments = ArrayList<Segment>()
+    var dynamic = 0L
+    var end = 0L
+    var i = 0L
+    while (i < count) {
+        val pos = start + i * stride
+        val typ = b.u32(pos)
+        val offset = b.u64(pos + 8L)
+        val length = b.u64(pos + 32L)
+        b.requireRange(offset, length)
+        if (typ == 1L) segments.add(Segment(b.u64(pos + 16L), offset, length))
+        if (typ == 2L) {
+            image.dynamic = true
+            dynamic = offset
+            end = offset + length
+        }
+        if (typ == 3L) {
+            val interpreter = b.cString(offset, offset + length)
+            ensure(
+                interpreter == target.interpreter(),
+                b.label +
+                    ": ELF interpreter " +
+                    interpreter +
+                    " does not match target interpreter " +
+                    target.interpreter()
+            )
+        }
+        i += 1L
+    }
+    var strings = 0L
+    var length = 0L
+    val tags = ArrayList<(Long, Long)>()
+    while (dynamic + 16L <= end) {
+        val tag = b.u64(dynamic)
+        if (tag == 0L) break
+        if (tag in [1L, 5L, 10L, 14L, 15L, 29L]) {
+            val value = b.u64(dynamic + 8L)
+            if (tag == 5L)
+                strings = value
+            else if (tag == 10L) length = value else tags.add((tag, value))
+        }
+        dynamic += 16L
+    }
+    if (tags.size > 0L) {
+        val address = strings
+        val segment = segments.find { address >= it.address && address - it.address < it.size } ?:
+            fail("missing ELF dynamic string table")
+        val table = segment.offset + (strings - segment.address)
+        b.requireRange(table, length)
+        for ((tag, value) in tags) {
+            ensure(value < length, "invalid ELF string offset")
+            val text = b.cString(table + value, table + length)
+            if (tag == 1L)
+                image.libraries.add(text)
+            else if (tag == 14L)
+                image.soname = Some(text)
+            else
+                for (entry in text.split(":"))
+                    image.paths.add(entry)
+        }
+    }
+    return Some(image)
+}
+
+private fun systemPath(file: Path): Boolean {
+    val text = file.decodeUtf8()
+    return ["/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/"].any { text.startsWith(it) }
+}
+
+private class ElfSearch(val d: Deployment) {
+    private val system = HashMap<String, Path>()
+    private var queried = false
+    private fun queryLdConfig() {
+        queried = true
+        d.inputs.watch(path("/etc/ld.so.cache"))
+        val arch = if (d.target.arch == "aarch64") "AArch64" else "x86-64"
+        for (line in d.tools.read("ldconfig", ["-p"]).split("\n")) {
+            if (!line.contains(" => ")) continue
+            val left = line.substringBefore(" => ").trim()
+            val flags = left.substringAfter("(").substringBefore(")").split(",")
+            val name = left.substringBefore(" ")
+            if (flags.any { it.trim() == arch } && !system.containsKey(name))
+                system[name] = path(line.substringAfter(" => ").trim())
+        }
+    }
+    fun resolve(image: ElfImage, name: String, known: List<ElfImage>): String? {
+        val basename = baseOf(name)
+        val found = known.filter { it.soname == Some(name) || it.source.leaf() == basename }
+        ensure(
+            found.map { it.source.canonicalize() }.distinct().size <= 1L,
+            "ambiguous private dependency " + name
+        )
+        if (found.size > 0L) return Some(found[0L].dest)
+        val origin = image.source.dir()
+        val candidates = ArrayList<Path>()
+        for (dir in d.config.libraries)
+            candidates.add(dir.at(basename))
+        for (dir in image.paths) {
+            val text = dir.replace("${ORIGIN}", "$ORIGIN")
+            if (!text.replace("$ORIGIN", "").contains("$"))
+                candidates.add(origin.at(text.replace("$ORIGIN", origin.decodeUtf8())).at(basename))
+        }
+        if (name.contains("/")) candidates.add(origin.at(name))
+        var file: Path? = None
+        for (candidate in candidates) {
+            d.inputs.watch(candidate)
+            if (candidate.isFile()) {
+                file = Some(candidate);
+                break
+            }
+        }
+        if (file == None) {
+            if (!queried) queryLdConfig()
+            file = system[name]
+        }
+        val selected = file ?:
+            fail(
+                image.source.display() +
+                    ": missing ELF dependency " +
+                    name +
+                    "; declare private files/library-search-paths or install the build host's runtime library"
+            )
+        d.inputs.watch(selected)
+        val resolved = selected.canonicalize()
+        if (d.format != "appimage" && systemPath(resolved)) return None
+        for ((dest, original) in d.sources)
+            if (original.canonicalize() == resolved) return Some(dest)
+        val dest = d.linuxBase + "/lib/" + resolved.leaf()
+        d.add(resolved, dest)
+        return Some(dest)
+    }
+}
+
+fun Deployment.collectElf(): List<ElfImage> {
+    val ignored = config.linux.table("appimage").strings("system-libraries")
+    for (name in ignored)
+        ensure(
+            name != "" && !name.any { it.code <= 32 || it == '/' || it == '\\' },
+            "appimage.system-libraries requires SONAMEs"
+        )
+    val search = ElfSearch(this)
+    val files = ArrayList<ElfImage>()
+    val visited = HashSet<String>()
+    var index = 0L
+    while (true) {
+        for ((dest, file) in sources) {
+            if (!visited.add(dest)) continue
+            when (inspectElf(file, dest, target)) {
+                case Some(val code) -> files.add(code)
+                case None -> Unit
+            }
+        }
+        if (index >= files.size) break
+        val image = files[index]
+        for (name in image.libraries) {
+            if (target.muslLib(name) ||
+                (format == "appimage" && (target.systemElf(name) || name in ignored))
+            )
+                continue
+            val dependency = search.resolve(image, name, files)
+            if (dependency != None) image.changes[name] = dependency!!
+        }
+        index += 1L
+    }
+    ensure(
+        files.any { it.dest == mainDest && it.entry != 0L },
+        "main input is not an executable ELF image for " + target.triple
+    )
+    for (file in files) {
+        val alias = joinPath(parentOf(file.dest), fileName(file.libraryName, "soname"))
+        if (alias != file.dest) link(alias, baseOf(file.dest))
+    }
+    return files
+}
+
+fun Deployment.relocateElf(images: List<ElfImage>) {
+    for (image in images) {
+        if (!image.dynamic) continue
+        val args = ArrayList<String>()
+        val dirs = HashSet<String>()
+        val _ = dirs.add(linuxBase + "/lib")
+        for ((name, to) in image.changes) {
+            val dep = images.find { it.dest == to } ?: fail("missing deployed ELF dependency " + to)
+            val _ = dirs.add(parentOf(to))
+            args.addAll(["--replace-needed", name, dep.libraryName])
+        }
+        val rpath = dirs
+            .sorted()
+            .joinToString(":") { dir ->
+                val rel = relative(parentOf(image.dest), dir)
+                if (rel == ".") "$ORIGIN" else "$ORIGIN/" + rel
+            }
+        args.addAll(["--set-rpath", rpath])
+        if (image.soname != None) args.addAll(["--set-soname", image.libraryName])
+        val file = root.at(image.dest)
+        args.add(file.decodeUtf8())
+        val mode = file.metadata().permissions and 0x1ff
+        if ((mode and 0x80) == 0) tools.run("chmod", ["u+w", file.decodeUtf8()])
+        tools.run("patchelf", args)
+        if ((mode and 0x80) == 0) tools.run("chmod", [mode.toString(8), file.decodeUtf8()])
+    }
+}

@@ -1,0 +1,104 @@
+package scoop.bundle
+
+import scoop.cli.*
+import scoop.collections.*
+import scoop.json.*
+import scoop.platform.io.*
+
+private fun report(message: String, format: String = "", target: String = "") {
+    println(
+        Json
+            .stringify(
+                jsonObject {
+                    add("schema", JsonValue.fromLong(1L))
+                    str("kind", "bundle-error")
+                    str("message", message)
+                    if (format != "") {
+                        str("format", format);
+                        str("target", target)
+                    }
+                }
+            )
+    )
+}
+
+private fun packageOne(input: Input, format: String, force: Boolean): Artifact {
+    if (input.target.os == "darwin" && format == "app")
+        return packageFormat(input, format, force, ::buildApp)
+    if (input.target.os == "linux" && format in ["deb", "rpm", "appimage"])
+        return packageFormat(input, format, force, ::buildLinux)
+    if (input.target.os == "windows" && format in ["nsis", "msi"])
+        return packageFormat(input, format, force, ::buildWindows)
+    fail("format " + format + " is unavailable for " + input.target.triple)
+}
+
+fun execute(options: Options) {
+    options.validate()
+    val input = prepare(options)
+    val failed = ArrayList<String>()
+    for (format in input.formats(options.formats)) {
+        try {
+            val artifact = packageOne(input, format, options.force)
+            if (options.messages == "json") {
+                println(
+                    Json
+                        .stringify(
+                            jsonObject {
+                                add("schema", JsonValue.fromLong(1L))
+                                str("kind", "bundle")
+                                str("format", format)
+                                str("target", input.target.triple)
+                                str("profile", input.profile)
+                                add("executable", input.executable.jsonPath())
+                                add("output", artifact.file.jsonPath())
+                                add("reused", JsonValue.fromBoolean(artifact.reused))
+                            }
+                        )
+                )
+            } else {
+                val action = if (artifact.reused) "reused" else "bundled"
+                println(action + " " + artifact.file.display() + " (" + format + ")")
+            }
+        } catch (error: Exception) {
+            val detail = error.message ?: "packaging failed"
+            standardError.writeLine(format + ": " + detail)
+            if (options.messages == "json") report(detail, format, input.target.triple)
+            failed.add(format)
+        }
+    }
+    if (failed.size > 0L) fail("failed formats: " + failed.joinToString(", "))
+}
+
+fun main(args: Array<String>): Int {
+    if (args.size == 2L && (args[1L] == "--version" || args[1L] == "-V")) {
+        println("scoop-bundle 0.1.0")
+        return 0
+    }
+    val parser = CliParser(
+        CliConfig("scoop-bundle", "Package a Scoop executable and its resources"),
+        Options.Companion
+    )
+    var json = false
+    return try {
+        when (parser.parseCommandLine(args)) {
+            case CliResult.HelpRequested -> {
+                print(parser.help());
+                0
+            }
+
+            case CliResult.Parsed(val options) -> {
+                json = options.messages == "json"
+                execute(options)
+                0
+            }
+        }
+    } catch (error: CliParseException) {
+        standardError.writeLine(error.message ?: "invalid arguments")
+        2
+    } catch (error: Exception) {
+        val detail = error.message ?: "bundle failed"
+        if (json) report(detail)
+        standardError.writeLine("scoop-bundle: " + detail)
+        1
+    }
+}

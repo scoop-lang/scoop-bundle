@@ -1,0 +1,40 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.platform.fs.*
+import scoop.platform.io.*
+
+fun Path.header(count: Long): Binary {
+    val bytes = MutableArray<Byte>(count) { _ -> 0.toByte() }
+    val length = File.open(this).use { it.readInto(bytes) }
+    return Binary(Array<Byte>(if (length < 0L) 0L else length) { bytes[it] }, display())
+}
+
+class Binary(val bytes: Array<Byte>, val label: String) {
+    val size: Long get() = bytes.size
+    fun requireRange(offset: Long, count: Long) {
+        ensure(offset >= 0L && count >= 0L && offset <= size - count, "truncated image: " + label)
+    }
+    fun byteAt(at: Long): Long {
+        requireRange(at, 1L)
+        return bytes[at].toLong() and 255L
+    }
+    fun u16(at: Long): Long = byteAt(at) + byteAt(at + 1L) * 256L
+    fun u32(at: Long): Long = u16(at) + u16(at + 2L) * 65536L
+    fun big(at: Long): Long = ((byteAt(at) * 256L + byteAt(at + 1L)) * 256L + byteAt(at + 2L)) *
+        256L +
+        byteAt(at + 3L)
+    fun u64(at: Long): Long {
+        val high = u32(at + 4L)
+        ensure(high < 2147483648L, "image offset out of range: " + label)
+        return u32(at) + high * 4294967296L
+    }
+    fun cString(at: Long, limit: Long): String {
+        ensure(at >= 0L && at < limit && limit <= size, "invalid string bounds: " + label)
+        var end = at
+        while (end < limit && byteAt(end) != 0L)
+            end += 1L
+        ensure(end < limit, "unterminated image string: " + label)
+        return String.fromUtf8(Array<Byte>(end - at) { bytes[at + it] })
+    }
+}

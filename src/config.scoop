@@ -1,0 +1,319 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.json.*
+import scoop.platform.fs.*
+import scoop.text.*
+import scoop.toml.*
+
+val emptyTable = Toml.parse("").root
+
+fun TomlValue.table(key: String): TomlValue {
+    val value = this[key] ?: emptyTable
+    ensure(value.kind == TomlKind.Table, "expected a table for " + key)
+    return value
+}
+
+fun TomlValue.string(key: String): String? = this[key]?.asString()
+
+fun TomlValue.flag(key: String, fallback: Boolean = false): Boolean = this[key]?.asBoolean() ?:
+    fallback
+
+fun TomlValue.required(key: String): String = string(key) ?: fail("missing bundle field " + key)
+
+fun TomlValue.items(key: String): Array<TomlValue> = this[key]?.elements() ?: []
+
+fun TomlValue.strings(key: String): List<String> = items(key).map { it.asString() }
+
+fun TomlValue.oneOf(key: String, choices: String) {
+    if (key in keys())
+        ensure(
+            required(key) in choices.split(" "),
+            "invalid " + key + ", expected one of " + choices
+        )
+}
+
+// Validate unused platform sections too, so misspelled fields fail on every host.
+fun TomlValue.fields(
+    label: String,
+    strings: String = "",
+    flags: String = "",
+    lists: String = "",
+    tables: String = ""
+) {
+    for (key in keys()) {
+        val value = this[key]!!
+        if (key in strings.split(" "))
+            ensure(value.kind == TomlKind.String, label + "." + key + " must be a string")
+        else if (key in flags.split(" "))
+            ensure(value.kind == TomlKind.Boolean, label + "." + key + " must be a boolean")
+        else if (key in lists.split(" ")) {
+            ensure(
+                value.kind == TomlKind.Array && value.elements().all { it.kind == TomlKind.String },
+                label + "." + key + " must be a string array"
+            )
+        } else if (!(key in tables.split(" "))) fail("unknown field " + label + "." + key)
+    }
+}
+
+private fun validateSchema(t: TomlValue) {
+    t
+        .fields(
+            "bundle",
+            "identifier name version display-name description license repository homepage publisher",
+            lists = "icons library-search-paths",
+            tables = "schema files macos linux windows tools"
+        )
+    ensure(t["schema"]?.asLong() == Some(1L), "bundle.schema must be 1")
+    val tools = t.table("tools")
+    for (key in tools.keys())
+        ensure(tools[key]!!.kind == TomlKind.String, "tool paths must be strings")
+    val mac = t.table("macos")
+    mac
+        .fields(
+            "macos",
+            "short-version build-version minimum-system-version info-plist",
+            lists = "formats",
+            tables = "signing"
+        )
+    val signing = mac.table("signing")
+    signing.fields("macos.signing", "mode identity entitlements", "hardened-runtime timestamp")
+    signing.oneOf("mode", "ad-hoc identity none")
+    val linux = t.table("linux")
+    linux
+        .fields(
+            "linux",
+            flags = "terminal",
+            lists = "formats categories",
+            tables = "actions deb rpm appimage"
+        )
+    linux.table("deb").fields("linux.deb", "maintainer section version revision", lists = "depends")
+    linux.table("rpm").fields("linux.rpm", "version release", lists = "requires")
+    linux.table("appimage").fields("linux.appimage", lists = "system-libraries")
+    for (action in linux.items("actions")) {
+        action.fields("linux.actions", "title id", lists = "arguments")
+        val _ = action.required("id")
+        val _ = action.required("title")
+    }
+    val win = t.table("windows")
+    win.fields("windows", "install-mode vc-runtime", "notifications", "formats", "nsis msi signing")
+    win.oneOf("install-mode", "per-user per-machine")
+    win.oneOf("vc-runtime", "system app-local")
+    win
+        .table("msi")
+        .fields(
+            "windows.msi",
+            "upgrade-code product-version",
+            "start-menu-shortcut desktop-shortcut"
+        )
+    win.table("nsis").fields("windows.nsis", "file-version", "start-menu-shortcut desktop-shortcut")
+    if ("signing" in win.keys()) {
+        val cert = win.table("signing")
+        cert.fields("windows.signing", "certificate-thumbprint timestamp-url certificate-store")
+        cert.oneOf("certificate-store", "current-user local-machine")
+        val _ = cert.required("certificate-thumbprint")
+        val _ = cert.required("timestamp-url")
+    }
+}
+
+fun digit(c: Char): Boolean = c >= '0' && c <= '9'
+
+fun alpha(c: Char): Boolean = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+
+fun asciiWord(text: String): Boolean = text !=
+    "" &&
+    text.all { alpha(it) || digit(it) || it == '-' }
+
+fun digits(text: String): Boolean = text != "" && text.all { digit(it) }
+
+fun semver(text: String): Boolean {
+    val head = text.substringBefore("+")
+    if (head != text && !text.substringAfter("+").split(".").all { asciiWord(it) }) return false
+    val version = head.substringBefore("-")
+    if (version !=
+        head &&
+        !head
+            .substringAfter("-")
+            .split(".")
+            .all { asciiWord(it) && (!digits(it) || it == "0" || !it.startsWith("0")) }
+    )
+        return false
+    val numbers = version.split(".")
+    return numbers.size ==
+        3L &&
+        numbers
+            .all { digits(it) && (it == "0" || !it.startsWith("0")) && it.toLongOrNone() != None }
+}
+
+fun fileName(text: String, field: String): String {
+    ensure(
+        text.trim() !=
+            "" &&
+            text !=
+            "." &&
+            text !=
+            ".." &&
+            !text.any { it.code < 32 || it.code == 127 || it == '/' || it == '\\' || it == ':' },
+        "bundle." + field + " must be a single nonempty file name"
+    )
+    return text
+}
+
+fun relativeDestination(text: String): String {
+    ensure(
+        text != "" && !text.startsWith("/") && !text.startsWith("\\"),
+        "destination must be a nonempty relative path"
+    )
+    val parts = ArrayList<String>()
+    for (part in text.replace("\\", "/").split("/")) {
+        if (part == "" || part == ".") continue
+        if (part == "..") {
+            ensure(parts.size > 0L, "destination escapes its package directory: " + text)
+            val _ = parts.removeAt(parts.size - 1L)
+        } else {
+            ensure(
+                !part.contains(":") && !part.any { it.code == 0 },
+                "invalid destination component " + part
+            )
+            parts.add(part)
+        }
+    }
+    ensure(parts.size > 0L, "destination must name a file or directory")
+    return parts.joinToString("/")
+}
+
+struct Target(val triple: String, val os: String, val arch: String, val abi: String) {
+    fun fact(key: String): String = when (key) {
+        case "os" -> os
+        case "arch" -> arch
+        case "env" -> abi
+        else -> fail("unknown target condition " + key + "; expected os, arch or env")
+    }
+    fun requireHost() {
+        ensure(
+            os == host && host != "other",
+            f"target ${triple} must be packaged on ${os}, current host is ${host}"
+        )
+    }
+    val section: String get() = if (os == "darwin") "macos" else os
+}
+
+val catalog: Array<Target> = [
+    Target("aarch64-apple-darwin", "darwin", "aarch64", "none"),
+    Target("x86_64-apple-darwin", "darwin", "x86_64", "none"),
+    Target("x86_64-unknown-linux-gnu", "linux", "x86_64", "gnu"),
+    Target("aarch64-unknown-linux-gnu", "linux", "aarch64", "gnu"),
+    Target("x86_64-unknown-linux-musl", "linux", "x86_64", "musl"),
+    Target("aarch64-unknown-linux-musl", "linux", "aarch64", "musl"),
+    Target("x86_64-pc-windows-msvc-ucrt", "windows", "x86_64", "msvc-ucrt"),
+    Target("x86_64-w64-windows-llvm-mingw-msvcrt", "windows", "x86_64", "llvm-mingw-msvcrt"),
+    Target("x86_64-w64-windows-llvm-mingw-ucrt", "windows", "x86_64", "llvm-mingw-ucrt"),
+    Target("aarch64-apple-ios", "ios", "aarch64", "none"),
+    Target("aarch64-apple-ios-sim", "ios", "aarch64", "simulator"),
+    Target("aarch64-unknown-linux-ohos", "hmos", "aarch64", "ohos"),
+    Target("wasm32-unknown-wasmgc", "none", "wasm32", "wasmgc")
+]
+
+fun targetFor(triple: String): Target = catalog.find { it.triple == triple } ?:
+    fail("unknown canonical Scoop target " + triple)
+
+fun conditions(value: TomlValue): List<String> = if (value.kind == TomlKind.String)
+    [value.asString()]
+else
+    value.elements().map { it.asString() }
+
+struct Mapping(
+    val source: Path,
+    val dest: String,
+    val kind: String,
+    val predicates: TomlValue,
+    val entitlements: Path?
+) {
+    fun matches(target: Target): Boolean = predicates
+        .keys()
+        .all { target.fact(it) in conditions(predicates[it]!!) }
+}
+
+class Settings(
+    val data: TomlValue,
+    val source: Path,
+    val name: String,
+    val version: String,
+    val displayName: String,
+    val metadata: JsonValue,
+    val deployment: String?
+) {
+    val id: String get() = data.required("identifier")
+    val mac: TomlValue get() = data.table("macos")
+    val linux: TomlValue get() = data.table("linux")
+    val windows: TomlValue get() = data.table("windows")
+    val baseVersion: String get() = version.substringBefore("-").substringBefore("+")
+    val files = ArrayList<Mapping>()
+    fun resolve(text: String): Path = source.dir().at(text)
+    val libraries: List<Path> get() = data.strings("library-search-paths").map { resolve(it) }
+    val icons: List<Path> get() = data.strings("icons").map { resolve(it) }
+    fun meta(key: String): String? = when (data.string(key)) {
+        case Some(val text) -> Some(text)
+        case None -> metadata[key]?.asString()
+    }
+    fun addMapping(item: TomlValue) {
+        item.fields("files", "from to kind", tables = "when macos")
+        val kind = item.required("kind")
+        item.oneOf("kind", "resource executable library framework file")
+        val predicate = item.table("when")
+        for (key in predicate.keys()) {
+            val _ = catalog[0L].fact(key)
+            for (value in conditions(predicate[key]!!)) {
+                ensure(
+                    catalog.any { it.fact(key) == value },
+                    f"bundle.files.when: unknown ${key} value ${value}"
+                )
+            }
+        }
+        val macos = item.table("macos")
+        macos.fields("files.macos", "entitlements")
+        val entitlement = macos.string("entitlements")
+        ensure(
+            entitlement == None || kind == "executable",
+            "macos.entitlements requires kind = executable"
+        )
+        files
+            .add(
+                Mapping(
+                    resolve(item.required("from")),
+                    relativeDestination(item.required("to")),
+                    kind,
+                    predicate,
+                    if (entitlement == None) None else Some(resolve(entitlement!!))
+                )
+            )
+    }
+}
+
+fun settings(
+    t: TomlValue,
+    source: Path,
+    cone: String? = None,
+    release: String? = None,
+    meta: JsonValue = jsonObject {},
+    deployment: String? = None
+): Settings {
+    validateSchema(t)
+    val id = t.required("identifier").split(".")
+    ensure(
+        id.size >= 2L && id.all { asciiWord(it) && alpha(it.getCharAt(0L)) },
+        "bundle.identifier must be a reverse-domain application identifier"
+    )
+    val name = fileName(
+        t.string("name") ?: (cone ?: fail("bundle.name is required for an existing executable")),
+        "name"
+    )
+    val version = t.string("version") ?:
+        (release ?: fail("bundle.version is required for an existing executable"))
+    ensure(semver(version), "bundle.version must be an exact SemVer")
+    val title = fileName(t.string("display-name") ?: name, "display-name")
+    val result = Settings(t, source, name, version, title, meta, deployment)
+    for (item in t.items("files"))
+        result.addMapping(item)
+    return result
+}

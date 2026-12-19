@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-26.04-arm, xcode-27, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: scoop-lang/scoop-base-cones/.github/actions/install-scoop@527a51bb7df37a2159b4c9ee9a49d83fea9ec99299075949443001d8bfee88c1
+        with:
+          version: 0.1.2
+      - name: Set up Linux packaging tools
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y patchelf rpm rpm2cpio cpio imagemagick file nsis desktop-file-utils
+          cd "$RUNNER_TEMP"
+          arch=$(uname -m)
+          curl -fsSL --retry 3 "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$arch.AppImage" -o tool
+          curl -fsSL --retry 3 "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-$arch" -o "runtime-$arch"
+          chmod +x tool "runtime-$arch"
+          ./tool --appimage-extract >/dev/null
+          ln -s "$PWD/squashfs-root/AppRun" appimagetool
+          echo "$PWD" >> "$GITHUB_PATH"
+          echo "SCOOP_BUNDLE_TEST_MAKENSIS=$(command -v makensis)" >> "$GITHUB_ENV"
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+      - name: Set up Windows packaging tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install -y nsis imagemagick --no-progress
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "${env:ProgramFiles(x86)}\NSIS" >> $env:GITHUB_PATH
+          Get-ChildItem "$env:ProgramFiles\ImageMagick-*" -Directory | ForEach-Object { $_.FullName >> $env:GITHUB_PATH }
+          $tools = Join-Path $env:RUNNER_TEMP 'wix'
+          dotnet tool install --tool-path $tools wix --version 5.0.2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $tools >> $env:GITHUB_PATH
+          $zip = Join-Path $env:RUNNER_TEMP 'ui.zip'
+          Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/wixtoolset.ui.wixext/5.0.2/wixtoolset.ui.wixext.5.0.2.nupkg' -OutFile $zip
+          Expand-Archive $zip -DestinationPath "$tools\ui"
+          $ui = Get-ChildItem "$tools\ui" -Recurse -Filter WixToolset.UI.wixext.dll | Select-Object -First 1
+          if (!$ui) { throw 'Missing WiX UI extension' }
+          $ui.DirectoryName >> $env:GITHUB_PATH
+      - name: Format, check, test and build
+        shell: bash
+        run: |
+          driver=scoop
+          if [[ "$RUNNER_OS" == Windows ]]; then driver=sco; fi
+          "$driver" fmt --check .
+          "$driver" check . --release
+          "$driver" check . --tests --release
+          "$driver" test . --release
+          "$driver" build . --release
+          "$driver" pm package --check . --offline
+      - name: Check native packages and run extracted applications
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python integration/test_bundle.py
+          else
+            python3 integration/test_bundle.py
+          fi

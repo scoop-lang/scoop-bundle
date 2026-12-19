@@ -1,0 +1,229 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.platform.fs.*
+import scoop.text.*
+import scoop.toml.*
+
+fun xml(text: String): String = text
+    .replace("&", "&amp;")
+    .replace("<", "&lt;")
+    .replace(">", "&gt;")
+    .replace("\"", "&quot;")
+    .replace("'", "&apos;")
+
+fun numericVersion(text: String, label: String, count: Long): List<Long> {
+    val components = text.split(".")
+    ensure(
+        components.size <= count && components.all { digits(it) },
+        label + ": expected numeric version components"
+    )
+    return components.map { it.toLongOrNone() ?: fail("invalid " + label) }
+}
+
+fun macVersion(number: Long): String = f"${number / 65536L}.${number / 256L % 256L}.${
+    number % 256L
+}"
+
+fun macFields(config: Settings, minimum: Long, icon: Boolean): Map<String, String> {
+    val mac = config.mac
+    val version = config.version
+    ensure(
+        config.baseVersion ==
+            version ||
+            (mac.string("short-version") != None && mac.string("build-version") != None),
+        "pre-release/build metadata requires bundle.macos.short-version and build-version"
+    )
+    val short = mac.string("short-version") ?: version
+    ensure(
+        numericVersion(short, "short-version", 3L).size == 3L,
+        "bundle.macos.short-version needs three numeric components"
+    )
+    val build = mac.string("build-version") ?: version
+    val parts = numericVersion(build, "build-version", 3L)
+    ensure(
+        parts[0L] <= 9999L && parts.drop(1L).all { it <= 99L },
+        "bundle.macos.build-version exceeds Apple's numeric field limits"
+    )
+    val requested = config.deployment ?:
+        (mac.string("minimum-system-version") ?: macVersion(minimum))
+    val nums = numericVersion(requested, "minimum-system-version", 3L).toMutableList()
+    while (nums.size < 3L)
+        nums.add(0L)
+    ensure(
+        nums[0L] <= 65535L && nums[1L] <= 255L && nums[2L] <= 255L,
+        "invalid minimum-system-version"
+    )
+    val packed = nums[0L] * 65536L + nums[1L] * 256L + nums[2L]
+    ensure(
+        packed >= minimum,
+        "bundle.macos.minimum-system-version is lower than a packaged binary's deployment target " +
+            macVersion(minimum)
+    )
+    val fields = LinkedHashMap<String, String>()
+    fields["CFBundleIdentifier"] = config.id
+    fields["CFBundleExecutable"] = config.name
+    fields["CFBundleName"] = config.name
+    fields["CFBundleDisplayName"] = config.displayName
+    fields["CFBundlePackageType"] = "APPL"
+    fields["CFBundleInfoDictionaryVersion"] = "6.0"
+    fields["CFBundleShortVersionString"] = short
+    fields["CFBundleVersion"] = build
+    fields["LSMinimumSystemVersion"] = macVersion(packed)
+    if (icon) fields["CFBundleIconFile"] = "AppIcon"
+    return fields
+}
+
+private fun Deployment.plist(minimum: Long, icon: Boolean) {
+    val fields = macFields(config, minimum, icon)
+    val destination = generated("Contents/Info.plist")
+    val extra = config.mac.string("info-plist")
+    if (extra == None) {
+        val content = StringBuilder()
+        content
+            .append(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n"
+            )
+        for ((name, value) in fields)
+            content.append("<key>" + name + "</key><string>" + xml(value) + "</string>\n")
+        content.append("</dict></plist>\n")
+        destination.writeText(content.toString())
+        return
+    }
+    val file = config.resolve(extra!!)
+    inputs.watch(file)
+    val out = destination.decodeUtf8()
+    tools.run("plutil", ["-convert", "xml1", "-o", out, file.decodeUtf8()])
+    val document = destination.readText()
+    for ((name, value) in fields) {
+        if (document.contains("<key>" + name + "</key>")) {
+            val actual = tools
+                .read("plutil", ["-extract", name, "raw", "-expect", "string", "-o", "-", out])
+                .trimEnd { it == '\n' }
+            ensure(
+                actual == value,
+                "generated Info.plist key " + name + " conflicts with the configured value"
+            )
+        } else
+            tools.run("plutil", ["-insert", name, "-string", value, out])
+    }
+}
+
+private fun Deployment.appIcon(): Boolean {
+    val icons = config.icons
+    if (icons.size == 0L) return false
+    val output = generated("Contents/Resources/AppIcon.icns")
+    val icns = icons.find { it.leaf().lowercaseAscii().endsWith(".icns") }
+    if (icns != None) {
+        inputs.watch(icns!!)
+        val _ = icns!!.copyTo(output)
+        return true
+    }
+    val png = icons.find { it.leaf().lowercaseAscii().endsWith(".png") } ?:
+        fail("macOS icons require an ICNS or PNG input")
+    inputs.watch(png)
+    val header = png.header(24L)
+    ensure(
+        header.size == 24L && header.big(0L) == 0x89504e47L && header.big(16L) == header.big(20L),
+        "macOS icon must be square PNG"
+    )
+    val folder = scratch.at("AppIcon.iconset")
+    folder.createDirectory()
+    for (size in [16, 32, 128, 256, 512]) {
+        for (scale in [1, 2]) {
+            val tail = if (scale == 2) "@2x.png" else ".png"
+            val file = folder.at(f"icon_${size}x${size}${tail}")
+            val pixels = (size * scale).toString()
+            val _ = tools
+                .read("sips", ["-z", pixels, pixels, png.decodeUtf8(), "--out", file.decodeUtf8()])
+        }
+    }
+    tools.run("iconutil", ["-c", "icns", "-o", output.decodeUtf8(), folder.decodeUtf8()])
+    return true
+}
+
+private fun Deployment.signApp(images: List<MachImage>) {
+    val signing = config.mac.table("signing")
+    val mode = signing.string("mode") ?: "ad-hoc"
+    val entitlement = HashMap<String, Path>()
+    for (item in config.files) {
+        if (item.matches(target) && item.entitlements != None) {
+            val dest = "Contents/MacOS/" + item.dest
+            ensure(
+                root.at(dest).isFile(),
+                "helper entitlements require a single executable: " + dest
+            )
+            entitlement[dest] = item.entitlements!!
+        }
+    }
+    if (mode == "none") {
+        ensure(
+            signing.size == 1L && entitlement.size == 0L,
+            "signing.mode = none cannot have signing options or helper entitlements"
+        )
+        for (image in images)
+            if (image.signed)
+                tools.run("codesign", ["--remove-signature", root.at(image.dest).decodeUtf8()])
+        return
+    }
+    val cert = mode == "identity"
+    val identity = signing.string("identity") ?: "-"
+    if (cert)
+        ensure(
+            identity != "-" && identity.trim() != "",
+            "bundle.macos.signing.identity is required in identity mode"
+        )
+    else {
+        ensure(signing.string("identity") == None, "ad-hoc signing does not accept identity")
+        ensure(!signing.flag("timestamp"), "ad-hoc signing cannot request a trusted timestamp")
+    }
+    if (signing.string("entitlements") != None)
+        entitlement[""] = config.resolve(signing.required("entitlements"))
+    val targets = ArrayList<String>()
+    for (image in images)
+        if (image.dest != mainDest) targets.add(image.dest)
+    for (dir in directories) {
+        if ([".framework", ".app", ".bundle", ".xpc"].any { dir.endsWith(it) }) targets.add(dir)
+    }
+    val ordered = targets.distinct().sortedBy { 0L - it.split("/").size }.toMutableList()
+    ordered.add("")
+    for (dest in ordered) {
+        val args = ArrayList<String>()
+        args.addAll(["--force", "--sign", identity])
+        if (signing.flag("hardened-runtime", cert)) args.addAll(["--options", "runtime"])
+        args.add(if (signing.flag("timestamp", cert)) "--timestamp" else "--timestamp=none")
+        if (entitlement.containsKey(dest)) {
+            val file = entitlement[dest]!!
+            inputs.watch(file)
+            args.addAll(["--entitlements", file.decodeUtf8()])
+        }
+        args.add((if (dest == "") root else root.at(dest)).decodeUtf8())
+        tools.run("codesign", args)
+    }
+    tools.run("codesign", ["--verify", "--deep", "--strict", root.decodeUtf8()])
+}
+
+fun buildApp(d: Deployment): String {
+    d.payload()
+    for (resource in d.input.resources)
+        d.add(resource, "Contents/Resources/" + resource.leaf())
+    val code = d.collectMach()
+    val modes = HashMap<Path, Int>()
+    var minimum = 0L
+    for (image in code) {
+        if (image.minimum > minimum) minimum = image.minimum
+        val file = d.root.at(image.dest)
+        val mode = file.metadata().permissions and 0x1ff
+        if ((mode and 0x80) == 0) {
+            modes[file] = mode
+            d.tools.run("chmod", ["u+w", file.decodeUtf8()])
+        }
+    }
+    d.plist(minimum, d.appIcon())
+    for (image in code)
+        d.relocateMach(image)
+    d.signApp(code)
+    for ((file, mode) in modes)
+        d.tools.run("chmod", [mode.toString(8), file.decodeUtf8()])
+    return d.artifact
+}

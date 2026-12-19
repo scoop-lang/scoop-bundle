@@ -1,0 +1,166 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.io.encoding.Base64
+import scoop.json.*
+import scoop.platform.env.*
+import scoop.platform.fs.*
+import scoop.platform.io.*
+import scoop.platform.process.*
+import scoop.platform.system.*
+import scoop.text.*
+
+class BundleError(val detail: String) : Exception(Some(detail))
+
+fun fail(message: String): Nothing = throw BundleError(message)
+
+fun ensure(value: Boolean, message: String) {
+    if (!value) fail(message)
+}
+
+val host = when (operatingSystem) {
+    case OperatingSystem.Darwin -> "darwin"
+    case OperatingSystem.Windows -> "windows"
+    case OperatingSystem.Linux -> "linux"
+    else -> "other"
+}
+
+fun envText(key: String): String? = environmentVariable(key)?.decodeUtf8()
+
+fun path(text: String): Path = Path.fromString(text)
+
+fun Path.at(name: String): Path = resolve(path(name))
+
+fun Path.absolute(): Path = if (isAbsolute) this else currentDirectory().resolve(this)
+
+fun Path.leaf(): String = fileName?.decodeUtf8() ?: fail("missing file name in " + display())
+
+fun Path.dir(): Path = parent ?: fail("missing parent directory in " + display())
+
+fun Path.isDir(): Boolean = exists() && metadata().kind == FileKind.Directory
+
+fun Path.isFile(): Boolean = exists() && metadata().kind == FileKind.Regular
+
+fun Path.children(): List<Path> {
+    val files = ArrayList<Path>()
+    entries()
+        .use { stream ->
+            for (entry in stream)
+                files.add(entry.path)
+        }
+    return files.sortedBy { it.display() }
+}
+
+private fun hostBytes(value: OsString): Array<Byte> {
+    if (host != "windows") return value.toByteArray()
+    val units = value.toUtf16()
+    return Array<Byte>(units.size * 2L) { i ->
+        val unit = units[i / 2L].toInt()
+        (if (i % 2L == 0L) unit else unit / 256).toByte()
+    }
+}
+
+fun Path.jsonPath(): JsonValue {
+    val value = toOsString()
+    return try {
+        JsonValue.fromString(value.decodeUtf8())
+    } catch (_error: Exception) {
+        jsonObject {
+            add(
+                "encoding",
+                JsonValue.fromString(if (host == "windows") "WindowsWtf16Le" else "UnixBytes")
+            )
+            add("bytes", JsonValue.fromString(Base64.Default.encode(hostBytes(value))))
+        }
+    }
+}
+
+fun JsonValue.field(name: String): JsonValue = this[name] ?: fail("missing JSON field " + name)
+
+fun JsonValue.text(name: String): String = field(name).asString()
+
+fun JsonValue.pathValue(): Path {
+    if (kind == JsonValueKind.String) return path(asString())
+    val encoding = text("encoding")
+    val bytes = when (encoding) {
+        case "UnixBytes" -> {
+            ensure(host != "windows", "incompatible host path encoding");
+            Base64.Default.decode(text("bytes"))
+        }
+
+        case "WindowsWtf16Le" -> {
+            ensure(
+                (encoding == "UnixBytes") == (host != "windows"),
+                "incompatible host path encoding " + encoding
+            )
+            Base64.Default.decode(text("bytes"))
+        }
+
+        case "unix-bytes" -> {
+            val hex = text("hex")
+            ensure(host != "windows" && hex.charLength % 2L == 0L, "invalid Unix path")
+            Array<Byte>(hex.charLength / 2L) { i ->
+                (hex.substring(i * 2L, i * 2L + 2L).toIntOrNone(16) ?: fail("invalid path hex"))
+                    .toByte()
+            }
+        }
+
+        case "windows-wide" -> {
+            ensure(host == "windows", "incompatible host path encoding")
+            val units = field("units").elements()
+            Array<Byte>(units.size * 2L) { i ->
+                val unit = units[i / 2L].asLong()
+                ensure(unit >= 0L && unit <= 65535L, "invalid UTF-16 path")
+                (if (i % 2L == 0L) unit else unit / 256L).toByte()
+            }
+        }
+
+        else -> fail("incompatible host path encoding " + encoding)
+    }
+    if (host == "windows") {
+        ensure(bytes.size % 2L == 0L, "invalid UTF-16 path")
+        val units = Array<UShort>(bytes.size / 2L) { i ->
+            val unit = (bytes[2L * i].toInt() and 255) + 256 * (bytes[2L * i + 1L].toInt() and 255)
+            ensure(unit != 0, "NUL in host path")
+            unit.toUShort()
+        }
+        return Path.fromOsString(OsString.fromUtf16(units))
+    } else
+        ensure(!bytes.any { it == 0.toByte() }, "NUL in host path")
+    return Path.fromOsString(OsString.fromByteArray(bytes))
+}
+
+fun runTool(
+    program: Path,
+    argv: List<String>,
+    live: Boolean = false,
+    cwd: Path? = None,
+    variables: Map<String, String> = HashMap<String, String>()
+): String {
+    val process = command(program) {
+        for (item in argv)
+            arg(OsString.fromString(item))
+        for ((key, value) in variables)
+            env(OsString.fromString(key), OsString.fromString(value))
+        workingDirectory = cwd ?: currentDirectory()
+        stdout = Stdio.Pipe
+        stderr = if (live) Stdio.Inherit else Stdio.Pipe
+    }
+    val output = process.spawn(searchPath = !program.isAbsolute).use { it.communicate() }
+    val log = String.fromUtf8Lossy(output.stderr)
+    if (log != "") standardError.writeText(log)
+    val code = when (output.status) {
+        case ExitStatus.Exited(val status) -> status
+        case ExitStatus.Signaled(val signal) -> 128 + signal
+    }
+    if (code != 0)
+        fail(
+            program.display() +
+                " failed (" +
+                code.toString() +
+                "): " +
+                log.trim() +
+                String.fromUtf8Lossy(output.stdout)
+        )
+    return String.fromUtf8Lossy(output.stdout)
+}

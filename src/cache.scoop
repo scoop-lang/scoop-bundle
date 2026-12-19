@@ -1,0 +1,204 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.json.*
+import scoop.platform.env.*
+import scoop.platform.fs.*
+import scoop.platform.io.*
+import scoop.text.*
+import scoop.toml.*
+
+private fun snapshot(source: Path): String {
+    if (!source.exists(followLinks = false)) return "missing"
+    val st = source.metadata(followLinks = false)
+    val stamp = st.modifiedAt
+    val kind = when (st.kind) {
+        case FileKind.Directory -> "d"
+        case FileKind.SymbolicLink -> "l"
+        else -> "f"
+    }
+    return f"${kind}:${st.size}:${st.permissions}:${stamp.epochSeconds}:${
+        stamp.nanosecondsOfSecond
+    }"
+}
+
+fun JsonObjectBuilder.str(key: String, value: String) {
+    add(key, JsonValue.fromString(value))
+}
+
+fun cacheKey(input: Input, format: String): String = Json
+    .stringify(
+        jsonObject {
+            str("format", format)
+            str("target", input.target.triple)
+            str("profile", input.profile)
+            add("executable", input.executable.jsonPath())
+            add("source", input.config.source.jsonPath())
+            str("config", Toml.stringify(input.config.data))
+            str("name", input.config.name)
+            str("version", input.config.version)
+            str("deployment", input.config.deployment ?: "")
+            add("metadata", input.config.metadata)
+            str("path", envText("PATH") ?: "")
+            add(
+                "native_resources",
+                jsonArray {
+                    for (file in input.resources)
+                        add(file.jsonPath())
+                }
+            )
+        }
+    )
+
+private const val recordName = ".bundle-state.json"
+
+fun cached(directory: Path, key: String): Path? {
+    val file = directory.at(recordName)
+    if (!file.isFile()) return None
+    val text = file.readText()
+    val record = try {
+        Json.parse(text)
+    } catch (_invalid: Exception) {
+        return None
+    }
+    if (record["schema"]?.asLong() !=
+        Some(1L) ||
+        record.field("key").kind !=
+        JsonValueKind.String ||
+        record.text("key") !=
+        key
+    )
+        return None
+    val result = directory.at(record.text("artifact"))
+    if (!result.exists()) return None
+    for (item in record.field("inputs").elements()) {
+        if (snapshot(item.field("path").pathValue()) != item.text("state")) return None
+    }
+    return Some(result)
+}
+
+class Inputs {
+    private val watches = LinkedHashMap<Path, String>()
+    fun watch(file: Path) {
+        if (!watches.containsKey(file)) watches[file] = snapshot(file)
+    }
+    fun save(directory: Path, key: String, artifact: String) {
+        val entries = watches
+        val record = jsonObject {
+            add("schema", JsonValue.fromLong(1L))
+            str("key", key)
+            str("artifact", artifact)
+            add(
+                "inputs",
+                jsonArray {
+                    for ((file, stamp) in entries)
+                        add(
+                            jsonObject {
+                                add("path", file.jsonPath())
+                                str("state", stamp)
+                            }
+                        )
+                }
+            )
+        }
+        directory.at(recordName).writeAllBytes(Json.stringify(record).toByteArray())
+    }
+}
+
+class Tools(val config: Settings, val inputs: Inputs) {
+    private val resolved = HashMap<String, Path>()
+    fun get(name: String, preferred: String? = None): Path {
+        if (resolved.containsKey(name)) return resolved[name]!!
+        val custom = config.data.table("tools").string(name)
+        val file = if (custom != None) config.resolve(custom!!) else find(name, preferred)
+        inputs.watch(file)
+        ensure(file.isFile(), "cannot find " + name + " at " + file.display())
+        val actual = file.canonicalize()
+        inputs.watch(actual)
+        resolved[name] = actual
+        return actual
+    }
+    private fun find(name: String, preferred: String?): Path {
+        val win = host == "windows"
+        val defaultName = if (name == "wix-ui-extension")
+            "WixToolset.UI.wixext.dll"
+        else
+            name + (if (win) ".exe" else "")
+        val paths = (envText("PATH") ?: "").split(if (win) ";" else ":")
+        for (leaf in [preferred ?: defaultName, defaultName].distinct()) {
+            for (folder in paths) {
+                val file = path(folder).absolute().at(leaf)
+                inputs.watch(file)
+                if (file.isFile()) return file
+            }
+        }
+        fail(f"required tool ${name} is not installed; set bundle.tools.${name} to its path")
+    }
+    fun read(name: String, args: List<String>): String = runTool(get(name), args)
+    fun run(
+        name: String,
+        args: List<String>,
+        cwd: Path? = None,
+        variables: Map<String, String> = HashMap<String, String>()
+    ) {
+        val text = runTool(get(name), args, cwd = cwd, variables = variables)
+        if (text != "") standardError.writeText(text)
+    }
+}
+
+struct Artifact(val file: Path, val reused: Boolean)
+
+// Publish only after all tools, including signing, have finished successfully.
+fun publish(directory: Path, scratch: Path, next: Path) {
+    val previous = scratch.at("previous")
+    if (directory.exists()) directory.moveTo(previous)
+    try {
+        next.moveTo(directory)
+    } catch (error: Exception) {
+        if (previous.exists()) previous.moveTo(directory)
+        throw error
+    }
+}
+
+fun packageFormat(
+    input: Input,
+    format: String,
+    force: Boolean,
+    build: (Deployment) -> String
+): Artifact {
+    val parent = input.output.at(input.target.triple).at(input.profile).at(input.config.id)
+    parent.createDirectories()
+    val lock = parent.at("." + format + ".lock")
+    val directory = parent.at(format)
+    return File
+        .open(lock, OpenOptions(write = true, create = true))
+        .use { file ->
+            file
+                .withLock {
+                    val key = cacheKey(input, format)
+                    val hit = if (force) None else cached(directory, key)
+                    when (hit) {
+                        case Some(val previous) -> Artifact(previous, true)
+
+                        case None -> {
+                            val scratch = createTempDirectory(Some(parent), "." + format + "-")
+                            val next = scratch.at("publish")
+                            try {
+                                next.createDirectory()
+                                val deployment = Deployment(input, format, scratch, next)
+                                val artifact = build(deployment)
+                                ensure(
+                                    next.at(artifact).exists(),
+                                    "packaging tool did not produce " + artifact
+                                )
+                                deployment.inputs.save(next, key, artifact)
+                                publish(directory, scratch, next)
+                                Artifact(directory.at(artifact), false)
+                            } finally {
+                                scratch.deleteRecursively()
+                            }
+                        }
+                    }
+                }
+        }
+}

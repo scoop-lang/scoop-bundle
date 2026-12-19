@@ -1,0 +1,153 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.crypto.*
+import scoop.platform.fs.*
+import scoop.text.*
+import scoop.toml.*
+import scoop.uuid.Uuid
+
+const val iconFile = ".scoop-bundle.ico"
+
+fun Path.winPath(): String {
+    val text = decodeUtf8()
+    if (text.startsWith("\\\\?\\UNC\\")) return "\\\\" + text.substring(8L)
+    return if (text.startsWith("\\\\?\\")) text.substring(4L) else text
+}
+
+fun version5(namespace: Uuid, name: String): Uuid {
+    val prefix = namespace.toByteArray()
+    val suffix = name.toByteArray()
+    val bytes = Array<Byte>(16L + suffix.size) { i -> if (i < 16L) prefix[i] else suffix[i - 16L] }
+    val sum = digest(DigestAlgorithm.Sha1, bytes)
+    return Uuid
+        .fromByteArray(
+            Array<Byte>(16L) { i ->
+                when (i) {
+                    case 6L -> ((sum[i].toInt() and 15) or 80).toByte()
+                    case 8L -> ((sum[i].toInt() and 63) or 128).toByte()
+                    else -> sum[i]
+                }
+            }
+        )
+}
+
+fun notificationClass(id: String): String = "{" +
+    version5(Uuid.parse("6ba7b811-9dad-11d1-80b4-00c04fd430c8"), "scoop-notification:" + id)
+        .toString() +
+    "}"
+
+fun windowsVersion(settings: Settings, format: String): String {
+    val msi = format == "msi"
+    val field = if (msi) "product-version" else "file-version"
+    val explicit = settings.windows.table(format).string(field)
+    ensure(
+        explicit != None || settings.version == settings.baseVersion,
+        "pre-release/build metadata requires " + field
+    )
+    val text = explicit ?: (settings.version + if (msi) "" else ".0")
+    val limits = if (msi) [255L, 255L, 65535L] else [65535L, 65535L, 65535L, 65535L]
+    val parts = numericVersion(text, field, limits.size)
+    ensure(parts.size == limits.size, "invalid " + field)
+    var i = 0L
+    for (part in parts) {
+        ensure(part <= limits[i], field + " is out of range")
+        i += 1L
+    }
+    return text
+}
+
+// Substitutions are applied once. User text can itself contain template delimiters.
+fun render(template: String, values: Map<String, String>): String {
+    val parts = template.split("@")
+    var result = ""
+    var key = false
+    for (part in parts) {
+        result += if (key)
+            values[part] ?: fail("unknown installer template field " + part)
+        else
+            part
+        key = !key
+    }
+    return result
+}
+
+private fun collectDirectories(d: Deployment): List<String> {
+    val result = ArrayList<String>()
+    result.add("")
+    for (dir in d.directories)
+        result.add(dir)
+    return result.sorted()
+}
+
+class Installer(val d: Deployment, val output: Path, val icon: Boolean) {
+    val config: Settings get() = d.config
+    val version: String = windowsVersion(d.config, d.format)
+    val id: String = d.config.id
+    val key: String = "Software\\ScoopBundle\\" + id
+    val user = d.config.windows.string("install-mode") != Some("per-machine")
+    val hive = if (user) "HKCU" else "HKLM"
+    val other = if (user) "HKLM" else "HKCU"
+    val notify = d.config.windows.flag("notifications")
+    val start = d.config.windows.table(d.format).flag("start-menu-shortcut", true)
+    val desktop = d.config.windows.table(d.format).flag("desktop-shortcut")
+    val signing = "signing" in d.config.windows.keys()
+    val directories: List<String> = collectDirectories(d)
+    val files: List<String> = d.sources.keys.toList().sorted()
+
+    init {
+        ensure(!notify || start, "notifications require start-menu-shortcut")
+    }
+}
+
+private fun Deployment.windowsIcon(): Boolean {
+    val icons = config.icons
+    if (icons.size == 0L) return false
+    val ico = icons.find { it.leaf().lowercaseAscii().endsWith(".ico") }
+    if (ico != None) {
+        val header = ico!!.header(22L)
+        ensure(
+            header.u32(0L) ==
+                65536L &&
+                header.u16(4L) >
+                0L &&
+                header.byteAt(6L) ==
+                header.byteAt(7L),
+            "invalid or non-square ICO"
+        )
+        add(ico!!, iconFile)
+    } else {
+        val png = icons.find { it.leaf().lowercaseAscii().endsWith(".png") } ?:
+            fail("Windows icons require ICO or PNG")
+        inputs.watch(png)
+        val header = png.header(24L)
+        ensure(
+            header.big(0L) == 0x89504e47L && header.big(16L) == header.big(20L),
+            "Windows icon must be a square PNG"
+        )
+        val output = generated(iconFile)
+        tools
+            .run(
+                "magick",
+                [png.winPath(), "-define", "icon:auto-resize=256,128,64,48,32,16", output.winPath()]
+            )
+        sources[iconFile] = png
+    }
+    return true
+}
+
+fun buildWindows(d: Deployment): String {
+    val nsis = d.format == "nsis"
+    val artifact = d.config.name + "-" + d.config.version + "-x86_64." + if (nsis) "exe" else "msi"
+    d.payload()
+    if (nsis) d.unused("uninstall.exe")
+    val images = d.collectPe()
+    val installer = Installer(d, d.next.at(artifact), d.windowsIcon())
+    if (installer.signing)
+        for (image in images)
+            installer.sign(d.root.at(image.dest))
+    if (nsis) installer.buildNsis() else installer.buildMsi()
+    ensure(installer.output.isFile(), "installer tool did not produce " + artifact)
+    if (installer.signing) installer.sign(installer.output)
+    return artifact
+}

@@ -1,0 +1,76 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.json.*
+import scoop.platform.fs.*
+import scoop.test.*
+import scoop.text.*
+import scoop.toml.*
+
+fun demoConfig(extra: String = "", version: String = "1.2.3"): Settings {
+    val text = "schema=1\nname='demo'\nidentifier='org.example.demo'\nversion='" +
+        version +
+        "'\npublisher='Example & Co.'\n" +
+        extra
+    return settings(Toml.parse(text).root, path("bundle.toml"))
+}
+
+@Test
+private class ManifestTests {
+    @Test
+    fun rejectBadMetadataAndConflictingPaths() {
+        assertTrue(semver("1.2.3-alpha.2+build.8"))
+        for (text in ["1.2", "1.2.03", "1.2.3-a..1", "1.2.3-01", "1.0.0+"])
+            assertFalse(semver(text))
+        for (text in ["../data", "/etc", "assets/../../x", "C:\\absolute", "."]) {
+            val _ = assertFailsWith<BundleError> { val _ = relativeDestination(text) }
+        }
+        assertEquals("dir/b", relativeDestination("dir/a/../b"))
+        val _ = assertFailsWith<BundleError> { val _ = demoConfig("[macos]\nunknown = 42") }
+        val _ = assertFailsWith<BundleError> { val _ = demoConfig("icons='image.png'") }
+        val _ = assertFailsWith<BundleError> {
+            val _ = demoConfig("[[files]]\nfrom='data'\nto='a'\nkind='resource'\nwhen.os='invalid'")
+        }
+    }
+
+    @Test
+    fun targetSelection() {
+        val config = demoConfig(
+            "[[files]]\nfrom='data'\nto='a'\nkind='resource'\nwhen.os=['linux','darwin']\nwhen.arch='aarch64'\n[linux]\nformats=['rpm','deb']"
+        )
+        val target = targetFor("aarch64-unknown-linux-gnu")
+        assertTrue(config.files[0L].matches(target))
+        assertTrue(config.files[0L].matches(targetFor("aarch64-apple-darwin")))
+        assertFalse(config.files[0L].matches(targetFor("x86_64-unknown-linux-gnu")))
+        val input = Input(config, path("bin"), target, "release", path("out"), [])
+        assertEquals("rpm,deb", input.formats([]).joinToString(","))
+        assertEquals("deb", input.formats(["deb", "deb"]).joinToString(","))
+        assertEquals("../lib", relative("usr/lib/demo/bin", "usr/lib/demo/lib"))
+    }
+
+    @Test
+    fun desktopActionsAndEscaping() {
+        val config = demoConfig(
+            "display-name='A & B'\n[linux]\ncategories=['Development']\nterminal=true\n[[linux.actions]]\nid='new'\ntitle='Open'\narguments=['a b','%f']"
+        )
+        val text = config.desktop(false, true)
+        assertTrue(text.contains("Terminal=true\nCategories=Development;"))
+        assertTrue(text.contains("Actions=new;\n\n[Desktop Action new]"))
+        assertTrue(text.contains("Exec=\"/usr/bin/demo\" \"a b\" \"%%f\""))
+        assertEquals("\"a\\\\$b\"", desktopArgument("a$b"))
+        val _ = assertFailsWith<BundleError> {
+            val _ = demoConfig("[linux]\ncategories=['a;b']").desktop(false, false)
+        }
+    }
+
+    @Test
+    fun pathsAndBinaryBounds() {
+        val original = path("résumé/文 件")
+        assertEquals(original, original.jsonPath().pathValue())
+        val data = Binary([65.toByte(), 66.toByte(), 0.toByte(), 0.toByte()], "sample")
+        assertEquals(0x4241L, data.u16(0L))
+        assertEquals("AB", data.cString(0L, data.size))
+        val _ = assertFailsWith<BundleError> { val _ = data.u32(1L) }
+        val _ = assertFailsWith<BundleError> { val _ = data.cString(0L, 2L) }
+    }
+}
