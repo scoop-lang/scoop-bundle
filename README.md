@@ -10,21 +10,21 @@
 
 ## 构建与安装
 
-本仓库使用 Scoop 0.1.2 和 PM members 协议 19。Windows 上把下文的 `scoop` 换成 `sco`。
+从 0.1.1 开始，scoop-bundle 需要 Scoop 0.1.3 或更高版本。Windows 上把下文的 `scoop` 换成 `sco`。从 registry 安装后即可使用 `scoop bundle`。
 
-Scoop 0.1.2 发行版已内置 `bundle` 和 `scoop.cli` generator。保留旧工具链时，直接运行本仓库构建出的文件即可。下面用 macOS 资源示例演示。
+```sh
+scoop install scoop:scoop-bundle
+scoop bundle --version
+scoop bundle --help
+```
+
+本项目在 [Cone.toml](Cone.toml) 的 `[build-dependencies]` 中声明了 `scoop:scoop-cli-generator`。Scoop 自动为构建机编译并缓存 `scoop.cli` 生成器，无需全局安装。首次构建需要联网获取依赖。
+
+在仓库根目录中可以用 `scoop install --path .` 安装当前源码，也可以直接运行构建出的程序。以 macOS 为例。
 
 ```sh
 scoop build . --release -o ./target/scoop-bundle
 ./target/scoop-bundle examples/resources --format app --message-format json
-```
-
-如果所用工具链已移除内置的 `scoop.cli` generator，先执行 `scoop install scoop:scoop-cli-generator`。当工具链没有占用 `bundle` 子命令时，可以用标准安装流程注册本仓库的 `[tool.install]` 入口。
-
-```sh
-scoop install --path .
-scoop bundle --help
-scoop bundle examples/resources
 ```
 
 [资源示例](examples/resources/Cone.toml) 可以在三个系统上运行。它从安装位置读取内容，启动时的工作目录可以任意选择。[窗口示例](examples/gui/Cone.toml) 还演示了 GUI subsystem、Windows manifest 和图形应用的运行依赖。
@@ -140,7 +140,7 @@ scoop pm package --check .
 
 ## 发布
 
-CI 在四种宿主环境运行测试，并用 Scoop PM 生成 `registry-candidate`。候选包在本地模拟的 S3 存储中验证上传、重试和冲突处理。手动运行 Release 时，输入与 `Cone.toml` 一致的标签，例如 `scoop/scoop-bundle/v0.1.0`，只生成并验证候选包。
+CI 在四种宿主环境运行测试，并用 Scoop PM 生成 `registry-candidate`。候选包在本地模拟的 S3 存储中验证上传、重试和冲突处理。手动运行 Release 时，输入与 `Cone.toml` 一致的标签，例如 `scoop/scoop-bundle/v0.1.1`，只生成并验证候选包。
 
 推送 `scoop/scoop-bundle/v<版本>` 标签才会向 registry 发布。Release 复用相同提交在 `main` 上通过的 CI，否则先跑完整测试。仓库 Actions 需要配置变量 `R2_ENDPOINT_URL`、`R2_BUCKET_NAME` 和密钥 `R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`。
 
