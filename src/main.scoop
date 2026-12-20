@@ -71,7 +71,7 @@ fun execute(options: Options) {
 
 fun main(args: Array<String>): Int {
     if (args.size == 2L && (args[1L] == "--version" || args[1L] == "-V")) {
-        println("scoop-bundle 0.1.0")
+        println("scoop-bundle 0.1.1")
         return 0
     }
     val parser = CliParser(

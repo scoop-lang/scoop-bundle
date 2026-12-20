@@ -7,6 +7,7 @@ import plistlib
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -67,6 +68,13 @@ class BundleTests(unittest.TestCase):
                 self.assertEqual(row["kind"], "bundle")
                 self.assertTrue(Path(row["output"]).exists())
         return rows
+
+    def test_version_matches_cone(self):
+        with (ROOT / "Cone.toml").open("rb") as manifest:
+            cone = tomllib.load(manifest)["cone"]
+        expected = f"{cone['name']} {cone['version']}"
+        for option in ("--version", "-V"):
+            self.assertEqual(run(BIN, option).decode().strip(), expected)
 
     def test_resource_project(self):
         project = self.root / "sample"
