@@ -127,7 +127,7 @@ fun prepare(options: Options): Input {
             []
         )
     }
-    val defaultDriver = if (host == "windows") "sco.exe" else "scoop"
+    val defaultDriver = if (hostName() == "windows") "sco.exe" else "scoop"
     val driver = path(options.driver ?: (envText("SCOOP_DRIVER") ?: defaultDriver))
     val args = options.driverOptions()
     args.addAll(["pm", "--diagnostic-format", "human", "members", "--json"])

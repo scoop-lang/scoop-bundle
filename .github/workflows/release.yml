@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Build a candidate only, e.g. scoop/scoop-bundle/v0.1.1'
+        description: 'Build a candidate only, e.g. scoop/scoop-bundle/v0.2.0'
         required: true
         type: string
 

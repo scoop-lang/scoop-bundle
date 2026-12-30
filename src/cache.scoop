@@ -117,12 +117,12 @@ class Tools(val config: Settings, val inputs: Inputs) {
         inputs.watch(actual)
         // WiX resolves its native helpers via a file URI. Use a normal Win32
         // path for the tool itself as well as its arguments.
-        val tool = if (host == "windows") path(actual.winPath()) else actual
+        val tool = if (hostName() == "windows") path(actual.winPath()) else actual
         resolved[name] = tool
         return tool
     }
     private fun find(name: String, preferred: String?): Path {
-        val win = host == "windows"
+        val win = hostName() == "windows"
         val defaultName = if (name == "wix-ui-extension")
             "WixToolset.UI.wixext.dll"
         else

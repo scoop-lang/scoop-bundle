@@ -10,7 +10,7 @@
 
 ## 构建与安装
 
-从 0.1.1 开始，scoop-bundle 需要 Scoop 0.1.3 或更高版本。Windows 上把下文的 `scoop` 换成 `sco`。从 registry 安装后即可使用 `scoop bundle`。
+scoop-bundle 0.2.0 使用 Scoop 0.2.0-alpha.1 和 0.2.0 基础库。Windows 上把下文的 `scoop` 换成 `sco`。从 registry 安装后即可使用 `scoop bundle`。
 
 ```sh
 scoop install scoop:scoop-bundle
@@ -140,7 +140,7 @@ scoop pm package --check .
 
 ## 发布
 
-CI 在四种宿主环境运行测试，并用 Scoop PM 生成 `registry-candidate`。候选包在本地模拟的 S3 存储中验证上传、重试和冲突处理。手动运行 Release 时，输入与 `Cone.toml` 一致的标签，例如 `scoop/scoop-bundle/v0.1.1`，只生成并验证候选包。
+CI 在四种宿主环境运行测试，并用 Scoop PM 生成 `registry-candidate`。候选包在本地模拟的 S3 存储中验证上传、重试和冲突处理。手动运行 Release 时，输入与 `Cone.toml` 一致的标签，例如 `scoop/scoop-bundle/v0.2.0`，只生成并验证候选包。
 
 推送 `scoop/scoop-bundle/v<版本>` 标签才会向 registry 发布。Release 复用相同提交在 `main` 上通过的 CI，否则先跑完整测试。仓库 Actions 需要配置变量 `R2_ENDPOINT_URL`、`R2_BUCKET_NAME` 和密钥 `R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`。
 
