@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop-bundle"
-version = "0.1.1"
+version = "0.2.0"
 kind = "executable"
 description = "将 Scoop 应用、原生依赖和资源打包为 macOS、Linux 和 Windows 安装包"
 license = "MIT OR Apache-2.0"
@@ -18,15 +18,15 @@ keywords = ["bundle", "packaging", "cli"]
 subcommand = "bundle"
 
 [dependencies]
-"scoop:scoop.std" = "0.1.1"
-"scoop:scoop.platform" = "0.1.4"
-"scoop:scoop.json" = "0.1.2"
-"scoop:scoop.toml" = "0.1.1"
-"scoop:scoop.cli" = "0.1.2"
-"scoop:scoop.crypto" = "0.1.1"
+"scoop:scoop.std" = "0.2.0"
+"scoop:scoop.platform" = "0.2.0"
+"scoop:scoop.json" = "0.2.0"
+"scoop:scoop.toml" = "0.2.0"
+"scoop:scoop.cli" = "0.2.0"
+"scoop:scoop.crypto" = "0.2.0"
 
 [build-dependencies]
-"scoop:scoop-cli-generator" = "0.1.0"
+"scoop:scoop-cli-generator" = "0.2.0"
 
 [test-dependencies]
 "scoop:scoop.test" = "0.1.0"

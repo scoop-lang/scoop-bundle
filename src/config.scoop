@@ -6,10 +6,8 @@ import scoop.platform.fs.*
 import scoop.text.*
 import scoop.toml.*
 
-val emptyTable = Toml.parse("").root
-
 fun TomlValue.table(key: String): TomlValue {
-    val value = this[key] ?: emptyTable
+    val value = this[key] ?: tomlTable()
     ensure(value.kind == TomlKind.Table, "expected a table for " + key)
     return value
 }
@@ -190,6 +188,7 @@ struct Target(val triple: String, val os: String, val arch: String, val abi: Str
         else -> fail("unknown target condition " + key + "; expected os, arch or env")
     }
     fun requireHost() {
+        val host = hostName()
         ensure(
             os == host && host != "other",
             f"target ${triple} must be packaged on ${os}, current host is ${host}"

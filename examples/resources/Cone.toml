@@ -9,7 +9,7 @@ description = "A Scoop application reading a packaged resource"
 license = "UNLICENSED"
 
 [dependencies]
-"scoop:scoop.platform" = "0.1.0"
+"scoop:scoop.platform" = "0.2.0"
 
 [tool.bundle]
 schema = 1

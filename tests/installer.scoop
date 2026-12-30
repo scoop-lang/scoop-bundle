@@ -103,7 +103,7 @@ private class InstallerTests {
             assertTrue(script.contains("SetShellVarContext current"))
             val _ = assertFailsWith<BundleError> { nsis.d.unused("DATA/A B.txt") }
             val compiler = envText("SCOOP_BUNDLE_TEST_MAKENSIS")
-            if (compiler != None && host == "linux") {
+            if (compiler != None && hostName() == "linux") {
                 val source = dir.at("setup.nsi")
                 source.writeText(script)
                 val _ = runTool(

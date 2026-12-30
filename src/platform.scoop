@@ -18,7 +18,7 @@ fun ensure(value: Boolean, message: String) {
     if (!value) fail(message)
 }
 
-val host = when (operatingSystem) {
+fun hostName(): String = when (operatingSystem) {
     case OperatingSystem.Darwin -> "darwin"
     case OperatingSystem.Windows -> "windows"
     case OperatingSystem.Linux -> "linux"
@@ -52,7 +52,7 @@ fun Path.children(): List<Path> {
 }
 
 private fun hostBytes(value: OsString): Array<Byte> {
-    if (host != "windows") return value.toByteArray()
+    if (hostName() != "windows") return value.toByteArray()
     val units = value.toUtf16()
     return Array<Byte>(units.size * 2L) { i ->
         val unit = units[i / 2L].toInt()
@@ -68,7 +68,7 @@ fun Path.jsonPath(): JsonValue {
         jsonObject {
             add(
                 "encoding",
-                JsonValue.fromString(if (host == "windows") "WindowsWtf16Le" else "UnixBytes")
+                JsonValue.fromString(if (hostName() == "windows") "WindowsWtf16Le" else "UnixBytes")
             )
             add("bytes", JsonValue.fromString(Base64.Default.encode(hostBytes(value))))
         }
@@ -84,13 +84,13 @@ fun JsonValue.pathValue(): Path {
     val encoding = text("encoding")
     val bytes = when (encoding) {
         case "UnixBytes" -> {
-            ensure(host != "windows", "incompatible host path encoding");
+            ensure(hostName() != "windows", "incompatible host path encoding");
             Base64.Default.decode(text("bytes"))
         }
 
         case "WindowsWtf16Le" -> {
             ensure(
-                (encoding == "UnixBytes") == (host != "windows"),
+                (encoding == "UnixBytes") == (hostName() != "windows"),
                 "incompatible host path encoding " + encoding
             )
             Base64.Default.decode(text("bytes"))
@@ -98,7 +98,7 @@ fun JsonValue.pathValue(): Path {
 
         case "unix-bytes" -> {
             val hex = text("hex")
-            ensure(host != "windows" && hex.charLength % 2L == 0L, "invalid Unix path")
+            ensure(hostName() != "windows" && hex.charLength % 2L == 0L, "invalid Unix path")
             Array<Byte>(hex.charLength / 2L) { i ->
                 (hex.substring(i * 2L, i * 2L + 2L).toIntOrNone(16) ?: fail("invalid path hex"))
                     .toByte()
@@ -106,7 +106,7 @@ fun JsonValue.pathValue(): Path {
         }
 
         case "windows-wide" -> {
-            ensure(host == "windows", "incompatible host path encoding")
+            ensure(hostName() == "windows", "incompatible host path encoding")
             val units = field("units").elements()
             Array<Byte>(units.size * 2L) { i ->
                 val unit = units[i / 2L].asLong()
@@ -117,7 +117,7 @@ fun JsonValue.pathValue(): Path {
 
         else -> fail("incompatible host path encoding " + encoding)
     }
-    if (host == "windows") {
+    if (hostName() == "windows") {
         ensure(bytes.size % 2L == 0L, "invalid UTF-16 path")
         val units = Array<UShort>(bytes.size / 2L) { i ->
             val unit = (bytes[2L * i].toInt() and 255) + 256 * (bytes[2L * i + 1L].toInt() and 255)
