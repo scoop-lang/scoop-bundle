@@ -230,7 +230,10 @@ fun Deployment.collectElf(): List<ElfImage> {
             )
                 continue
             val dependency = search.resolve(image, name, files)
-            if (dependency != None) image.changes[name] = dependency!!
+            if (dependency != None) {
+                image.changes[name] = dependency!!
+                loads.add((image.dest, name, dependency!!))
+            }
         }
         index += 1L
     }

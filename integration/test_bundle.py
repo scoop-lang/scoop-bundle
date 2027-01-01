@@ -69,6 +69,120 @@ class BundleTests(unittest.TestCase):
                 self.assertTrue(Path(row["output"]).exists())
         return rows
 
+    def test_web(self):
+        web = self.root / "app.web"
+        web.mkdir()
+        for filename in [
+            "app.mjs",
+            "app.wasm",
+            "native.mjs",
+            "native.wasm",
+            "existing.ttf",
+        ]:
+            (web / filename).write_bytes(filename.encode())
+        (web / "resources.json").write_text('["existing.ttf"]')
+        (self.root / "extra.ttf").write_bytes(b"extra")
+        cfg = self.root / "web.toml"
+        cfg.write_text(
+            "[bundle]\nschema=1\nidentifier='org.example.web'\nname='web'\nversion='1.0.0'\n"
+            "[[bundle.requires]]\nkind='resource'\nfrom='extra.ttf'\nwhen.env='wasmgc'\n"
+        )
+        args = [
+            "--executable",
+            web,
+            "--config",
+            cfg,
+            "--target",
+            "wasm32-unknown-wasmgc",
+        ]
+        plan = json.loads(run(BIN, "plan", *args, "--json", cwd=self.root))
+        self.assertEqual(plan["kind"], "bundle-plan")
+        self.assertFalse(self.output.exists())
+        dest = Path(self.cli(*args)[0]["output"]) / "app.web"
+        self.assertEqual(
+            json.loads((dest / "resources.json").read_text()),
+            ["existing.ttf", "extra.ttf"],
+        )
+        self.assertEqual((web / "resources.json").read_text(), '["existing.ttf"]')
+        self.assertEqual(
+            (web / "native.wasm").read_bytes(), (dest / "native.wasm").read_bytes()
+        )
+        self.assertTrue(self.cli(*args)[0]["reused"])
+        cfg.write_text(cfg.read_text() + "to='existing.ttf'\n")
+        self.cli(*args, success=False)
+        (web / "native.wasm").unlink()
+        self.cli(*args, success=False)
+        self.assertTrue((dest / "native.wasm").is_file())
+
+    @unittest.skipUnless(OS == "Darwin", "requires Xcode")
+    def test_frameworks(self):
+        cfg = self.root / "sdk.toml"
+        cfg.write_text(
+            "[bundle]\nschema=1\nidentifier='org.example.sdk'\nname='Main'\nversion='1.0.0'\n"
+        )
+        (self.root / "dep.c").write_text("int dep(void) {return 42;}\n")
+        (self.root / "main.c").write_text(
+            "extern int dep(void); int api(void) {return dep();}\n"
+        )
+        for sdk, suffix, target in [
+            ("iphonesimulator", "-simulator", "aarch64-apple-ios-sim"),
+            ("iphoneos", "", "aarch64-apple-ios"),
+        ]:
+            work = self.root / sdk
+            work.mkdir()
+            cc = [
+                "xcrun",
+                "--sdk",
+                sdk,
+                "clang",
+                "-dynamiclib",
+                "-target",
+                f"arm64-apple-ios16.0{suffix}",
+                "-Wl,-headerpad_max_install_names",
+            ]
+            dep = work / "libDep.dylib"
+            binary = work / "libMain.dylib"
+            run(
+                *cc,
+                self.root / "dep.c",
+                "-o",
+                dep,
+                "-install_name",
+                "@rpath/libDep.dylib",
+            )
+            run(
+                *cc,
+                self.root / "main.c",
+                dep,
+                "-o",
+                binary,
+                "-install_name",
+                "@rpath/libMain.dylib",
+            )
+            before = binary.read_bytes()
+            flags = ["--executable", binary, "--config", cfg, "--target", target]
+            out = Path(self.cli(*flags, "--format", "framework")[0]["output"])
+            self.assertEqual(binary.read_bytes(), before)
+            self.assertTrue((out / "Dep.framework/Dep").is_file())
+            self.assertIn(
+                b"@rpath/Dep.framework/Dep",
+                run("otool", "-L", out / "Main.framework/Main"),
+            )
+            self.assertEqual(
+                len(json.loads((out / "embed.json").read_text())["frameworks"]), 2
+            )
+            if suffix:
+                sim = out
+        self.cli(
+            *flags[:-1], "aarch64-apple-ios-sim", "--format", "framework", success=False
+        )
+        xc = Path(
+            self.cli(*flags, "--format", "xcframework", "--slice", sim)[0]["output"]
+        )
+        for name in ["Dep", "Main"]:
+            info = plistlib.loads((xc / f"{name}.xcframework/Info.plist").read_bytes())
+            self.assertEqual(len(info["AvailableLibraries"]), 2)
+
     def test_version_matches_cone(self):
         with (ROOT / "Cone.toml").open("rb") as manifest:
             cone = tomllib.load(manifest)["cone"]
@@ -82,6 +196,42 @@ class BundleTests(unittest.TestCase):
             ROOT / "examples/resources",
             project,
             ignore=shutil.ignore_patterns("target", "Cone.lock"),
+        )
+        # A diamond. The app supplies one shared provider, two libraries request
+        # the same file. The leaf has an external config and a platform filter.
+        for name in ("theme", "first", "second"):
+            lib = self.root / name
+            (lib / "src").mkdir(parents=True)
+            (lib / "src/lib.scoop").write_text(
+                f"package example.{name}\nfun value(): Int = 1\n"
+            )
+            text = f"schema=1\n[cone]\ngroup='example'\nname='{name}'\nversion='1.0.0'\nkind='library'\n"
+            if name == "theme":
+                (lib / "ui.txt").write_text("test")
+                (lib / "Bundle.toml").write_text(
+                    "[bundle]\nschema=1\n[[bundle.requires]]\nkind='resource'\nfrom='ui.txt'\n"
+                    "[[bundle.requires]]\nkind='library'\nprovider='absent'\nfrom='skip'\nwhen.os='ios'\n"
+                    "[bundle.linux.deb]\ndepends=['libc6', 'libz1 | zlib1g']\n"
+                    "[bundle.linux.rpm]\nrequires=['(zlib or zlib-ng-compat)']\n"
+                )
+                text += "[tool.bundle]\nconfig='Bundle.toml'\n"
+            else:
+                text += (
+                    "[dependencies]\n'example:theme'={path='../theme',version='1.0.0'}\n"
+                    "[tool.bundle]\nschema=1\n[[tool.bundle.requires]]\nkind='resource'\n"
+                    "from='message.txt'\nprovider='common'\n"
+                    "[tool.bundle.linux.deb]\ndepends=[' libc6 ']\n"
+                    "[tool.bundle.linux.rpm]\nrequires=['(zlib or zlib-ng-compat)']\n"
+                )
+            (lib / "Cone.toml").write_text(text)
+        manifest = project / "Cone.toml"
+        manifest.write_text(
+            manifest.read_text().replace(
+                "[dependencies]",
+                "[dependencies]\n'example:first'={path='../first',version='1.0.0'}\n"
+                "'example:second'={path='../second',version='1.0.0'}",
+            )
+            + "\n[[tool.bundle.providers]]\nname='common'\npath='assets'\n"
         )
         flags = [project, "-p", "dev.scoop.bundle:resource-app"]
         expected = {
@@ -107,9 +257,15 @@ class BundleTests(unittest.TestCase):
                     )
                 app = output / "Contents/MacOS/resource-app"
             elif fmt == "deb":
+                self.assertEqual(
+                    run("dpkg-deb", "-f", output, "Depends").strip(),
+                    b"libc6, libz1 | zlib1g",
+                )
                 run("dpkg-deb", "-x", output, dest)
                 app = dest / "usr/bin/resource-app"
             elif fmt == "rpm":
+                requires = run("rpm", "-qp", "--requires", output)
+                self.assertEqual(requires.count(b"(zlib or zlib-ng-compat)"), 1)
                 run("cpio", "-idm", input=run("rpm2cpio", output), cwd=dest)
                 app = dest / "usr/bin/resource-app"
             elif fmt == "appimage":
@@ -121,10 +277,24 @@ class BundleTests(unittest.TestCase):
             else:
                 run("msiexec", "/a", output, "/qn", "TARGETDIR=" + str(dest))
                 app = next(dest.rglob("resource-app.exe"))
+            extracted = output if fmt == "app" else dest
+            for owner, leaf in [
+                ("theme", "ui.txt"),
+                ("first", "message.txt"),
+                ("second", "message.txt"),
+            ]:
+                self.assertEqual(
+                    len(list(extracted.rglob(f"cones/example/{owner}/{leaf}"))), 1
+                )
             self.assertEqual(
                 run(app, cwd=self.root).strip(), b"Hello from a bundled Scoop resource!"
             )
         one = [*flags, "--format", expected[0], "--format", expected[0]]
+        leaf = self.root / "theme/ui.txt"
+        stamp = leaf.stat()
+        leaf.write_text("next")
+        os.utime(leaf, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertFalse(self.cli(*one)[0]["reused"])
         (project / "assets/message.txt").write_text("new content", encoding="utf-8")
         (changed,) = self.cli(*one)
         self.assertFalse(changed["reused"])
@@ -133,16 +303,9 @@ class BundleTests(unittest.TestCase):
 
     @unittest.skipIf(OS == "Windows", "POSIX process fixture")
     def test_driver_progress_and_environment(self):
-        member = {
-            "coordinate": "example:app:1.0.0",
-            "kind": "executable",
-            "selected": True,
-            "manifest": str(self.root / "Cone.toml"),
-            "metadata": {},
-            "tool": {"bundle": {"toml": "schema=1\nidentifier='org.example.app'\n"}},
-        }
-        (self.root / "members.json").write_text(
-            json.dumps({"format": 19, "root": str(self.root), "members": [member]})
+        (self.root / "Cone.toml").write_text(
+            "schema=1\n[cone]\ngroup='example'\nname='app'\nversion='1.0.0'\n"
+            "kind='executable'\n[tool.bundle]\nschema=1\nidentifier='org.example.app'\n"
         )
         driver = self.root / "driver"
         driver.write_text("""#!/bin/sh
@@ -150,7 +313,6 @@ set -eu
 test "$BUNDLE_TEST_INHERITED" = present
 test "$1" = --sysroot
 echo " $* " | grep -q ' -p example:app '
-if test "$3" = pm; then exec cat members.json; fi
 test "$3" = build
 echo " $* " | grep -q ' --result-json '
 echo 'Compiling example:app:1.0.0' >&2

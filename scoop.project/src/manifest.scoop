@@ -1,0 +1,170 @@
+package scoop.project
+
+import scoop.collections.*
+import scoop.platform.fs.*
+import scoop.text.*
+import scoop.toml.*
+
+public class ProjectError public constructor(public val detail: String) : Exception(Some(detail))
+
+internal fun invalid(message: String): Nothing = throw ProjectError(message)
+
+internal fun document(text: String, origin: Path): TomlValue = try {
+    Toml.parse(text).root
+} catch (e: Exception) {
+    invalid(origin.display() + ": " + (e.message ?: "invalid TOML"))
+}
+
+internal fun TomlValue.requireText(name: String): String {
+    val value = this[name]?.asString() ?: invalid("missing " + name)
+    if (value.trim() == "") invalid("empty " + name)
+    return value
+}
+
+internal fun TomlValue.section(name: String): TomlValue {
+    val v = this[name] ?: tomlTable()
+    if (v.kind != TomlKind.Table) invalid("expected table " + name)
+    return v
+}
+
+internal fun TomlValue.rows(name: String): Array<TomlValue> = this[name]?.elements() ?: []
+
+public struct ConeKey(val group: String, val name: String) {
+    public val id: String get() = group + ":" + name
+    public companion object {
+        public fun parse(text: String): ConeKey {
+            val parts = text.split(":")
+            if (parts.size != 2L || parts.any { it.trim() == "" })
+                invalid("invalid Cone key " + text)
+            return ConeKey(parts[0L], parts[1L])
+        }
+    }
+}
+
+public struct ConeCoordinate(val key: ConeKey, val version: String) {
+    public val id: String get() = key.id + ":" + version
+    public companion object {
+        public fun parse(text: String): ConeCoordinate {
+            val parts = text.split(":")
+            if (parts.size != 3L || parts.any { it.trim() == "" })
+                invalid("invalid coordinate " + text)
+            return ConeCoordinate(ConeKey(parts[0L], parts[1L]), parts[2L])
+        }
+    }
+}
+
+/** The raw version or table is preserved. Relative sources use definition.parent. */
+public struct DependencyDeclaration(
+    val key: ConeKey,
+    val scope: String,
+    val value: TomlValue,
+    val definition: Path,
+    val reference: Path
+)
+
+public struct WorkspaceManifest(val origin: Path, val data: TomlValue) {
+    public companion object {
+        public fun parse(text: String, origin: Path): WorkspaceManifest {
+            val doc = document(text, origin)
+            if (doc["schema"]?.asLong() != Some(1L) || !doc.containsKey("workspace"))
+                invalid(origin.display() + ": expected schema 1 workspace")
+            return WorkspaceManifest(origin, doc.section("workspace"))
+        }
+    }
+}
+
+public struct ConeManifest(
+    val origin: Path,
+    val raw: TomlValue,
+    val cone: TomlValue,
+    val coordinate: ConeCoordinate,
+    val kind: String,
+    val dependencies: List<DependencyDeclaration>,
+    val workspace: WorkspaceManifest?
+) {
+    public fun tool(name: String): TomlValue? = raw.section("tool")[name]
+    public companion object {
+        public fun parse(
+            text: String,
+            origin: Path,
+            workspace: WorkspaceManifest? = None
+        ): ConeManifest = fromDocument(document(text, origin), origin, workspace)
+    }
+}
+
+private fun inherits(item: TomlValue): Boolean = item.kind ==
+    TomlKind.Table &&
+    item["workspace"]?.asBoolean() ==
+    Some(true)
+
+internal fun fromDocument(
+    doc: TomlValue,
+    origin: Path,
+    workspace: WorkspaceManifest?
+): ConeManifest {
+    if (doc["schema"]?.asLong() != Some(1L)) invalid(origin.display() + ": unsupported Cone schema")
+    val shared = workspace?.data ?: tomlTable()
+    var cone = doc.section("cone")
+    for ((name, item) in cone.members()) {
+        if (!inherits(item)) continue
+        if (item.size !=
+            1L ||
+            !(
+                name in
+                    [
+                        "group",
+                        "version",
+                        "license",
+                        "authors",
+                        "repository",
+                        "homepage",
+                        "documentation"
+                    ]
+            )
+        )
+            invalid(origin.display() + ": cannot inherit cone." + name)
+        cone = cone
+            .withField(
+                name,
+                shared.section("cone")[name] ?:
+                    invalid(origin.display() + ": missing workspace.cone." + name)
+            )
+    }
+    val coordinate = ConeCoordinate
+        .parse(
+            cone.requireText("group") +
+                ":" +
+                cone.requireText("name") +
+                ":" +
+                cone.requireText("version")
+        )
+    val kind = cone.requireText("kind")
+    if (!(kind in ["library", "native-app", "executable", "dynamic-library"]))
+        invalid("unknown Cone kind " + kind)
+    val deps = ArrayList<DependencyDeclaration>()
+    for (scope in ["dependencies", "test-dependencies", "build-dependencies"]) {
+        for ((name, item) in doc.section(scope).members()) {
+            var source = origin
+            var value = item
+            if (inherits(item)) {
+                if (item.keys().any { it != "workspace" && it != "when" })
+                    invalid("cannot override inherited dependency " + name)
+                source = workspace?.origin ?:
+                    invalid(origin.display() + ": no workspace for " + name)
+                val ref = shared.section("dependencies")[name] ?:
+                    invalid(source.display() + ": missing workspace dependency " + name)
+                value = if (!item.containsKey("when"))
+                    ref
+                else {
+                    val table = if (ref.kind == TomlKind.String)
+                        tomlTable { add("version", ref) }
+                    else
+                        ref
+                    table.withField("when", item["when"]!!)
+                }
+            }
+            deps.add(DependencyDeclaration(ConeKey.parse(name), scope, value, source, origin))
+        }
+    }
+    return ConeManifest(origin, doc, cone, coordinate, kind, deps, workspace)
+}

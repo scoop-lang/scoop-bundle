@@ -143,6 +143,7 @@ fun Deployment.collectPe(): List<PeImage> {
                 if (file.isFile()) continue
             }
             val dest = joinPath(parentOf(pe.dest), name)
+            loads.add((pe.dest, name, dest))
             val found = code
                 .filter {
                     it.source.leaf().lowercaseAscii() ==

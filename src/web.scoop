@@ -1,0 +1,92 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.json.*
+import scoop.platform.fs.*
+import scoop.text.*
+
+// The loader encodes an entire basename as one URL segment. Do not rename or
+// rewrite the generated modules, or merge a companion application's index.
+private class WebDirectory(val deployment: Deployment, val dest: String) {
+    private val names = LinkedHashMap<String, Path>()
+    private val reserved = ["app.mjs", "app.wasm", "native.mjs", "native.wasm", "resources.json"]
+    private val folded = HashSet<String>()
+    private val index = ArrayList<String>()
+
+    private fun include(file: Path, name: String, runtime: Boolean) {
+        val leaf = fileName(name, "web resource")
+        ensure(
+            file.metadata(false).kind == FileKind.Regular,
+            "web input is not a regular file: " + file.display()
+        )
+        deployment.inputs.content(file)
+        if (runtime && name in index) {
+            ensure(
+                fileDigest(file) == fileDigest(names[name]!!),
+                "conflicting web resource " + name
+            )
+            return
+        }
+        ensure(folded.add(leaf.lowercaseAscii()), "duplicate or reserved web file " + name)
+        if (runtime) index.add(leaf)
+        names[leaf] = file
+    }
+
+    fun read(dir: Path) {
+        ensure(dir.isDir() && dir.leaf().endsWith(".web"), "expected a .web application directory")
+        deployment.inputs.watch(dir)
+        for (name in reserved)
+            include(dir.at(name), name, false)
+        for (value in Json.parse(dir.at("resources.json").readText()).elements()) {
+            val name = fileName(value.asString(), "resources.json")
+            ensure(!(name in index), "duplicate resources.json entry " + name)
+            include(dir.at(name), name, true)
+        }
+        for (file in dir.children())
+            ensure(names.containsKey(file.leaf()), "unlisted web file " + file.display())
+    }
+    fun resource(file: Path, name: String) {
+        if (file.metadata(false).kind == FileKind.Directory) {
+            deployment.inputs.watch(file)
+            for (child in file.children())
+                resource(child, child.leaf())
+        } else
+            include(file, name, true)
+    }
+    fun write() {
+        for ((name, file) in names)
+            deployment.add(file, joinPath(dest, name))
+        if (!deployment.preview) {
+            val entries = index
+            val json = jsonArray {
+                for (name in entries)
+                    add(JsonValue.fromString(name))
+            }
+            deployment.root.at(dest).at("resources.json").writeText(Json.stringify(json))
+        }
+    }
+}
+
+fun buildWeb(d: Deployment): String {
+    ensure(d.target.abi == "wasmgc", "web requires a Wasm GC target")
+    if (!d.preview) d.root.createDirectory()
+    val main = WebDirectory(d, d.input.executable.leaf())
+    main.read(d.input.executable)
+    for ((_, entry) in d.plan.requests) {
+        if (entry.kind == "web") {
+            val other = WebDirectory(d, entry.dest)
+            other.read(entry.source)
+            other.write()
+        } else if (entry.kind == "resource")
+            main.resource(entry.source, entry.dest)
+        else
+            d.add(entry.source, entry.dest)
+    }
+    for (item in d.config.files) {
+        if (!item.matches(d.target)) continue
+        ensure(item.kind == "resource", "web only supports resource mappings")
+        main.resource(item.source, item.dest)
+    }
+    main.write()
+    return "package"
+}

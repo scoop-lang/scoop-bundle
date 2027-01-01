@@ -1,16 +1,18 @@
 # scoop-bundle
 
-用 Scoop 编写的桌面应用打包工具。它可以从可执行 Cone 构建应用，也可以直接打包已有的可执行文件。每种格式都在对应的桌面系统上生成。
+用 Scoop 编写的应用打包工具。支持从项目生产依赖图收集库的运行时声明，也可以直接打包已有的二进制或 Web 目录。桌面安装包在对应的系统上生成。
 
 | 系统 | 格式 | 支持的目标 |
 | --- | --- | --- |
-| macOS | `app` | arm64、x86_64 |
+| macOS | `app`、`framework`、`xcframework` | arm64、x86_64 |
+| iOS | `framework`、`xcframework` | macOS 上处理 arm64 设备和模拟器产物 |
+| Wasm GC | `web` | `wasm32-unknown-wasmgc` 的混合应用 |
 | Linux | `deb`、`rpm`、`appimage` | aarch64、x86_64，GNU 或 musl |
 | Windows | `nsis`、`msi` | x86_64，MSVC 或 LLVM MinGW |
 
 ## 构建与安装
 
-scoop-bundle 0.2.0 使用 Scoop 0.2.0-alpha.1 和 0.2.0 基础库。Windows 上把下文的 `scoop` 换成 `sco`。从 registry 安装后即可使用 `scoop bundle`。
+scoop-bundle 0.3.0 使用 Scoop 0.2.0-alpha.4 和 0.2.0 基础库。Windows 上把下文的 `scoop` 换成 `sco`。从 registry 安装后即可使用 `scoop bundle`。
 
 ```sh
 scoop install scoop:scoop-bundle
@@ -73,7 +75,7 @@ scoop bundle path/to/Cone.toml -p org.example:notes --profile release
 scoop bundle path/to/project --format deb --format rpm --output-dir dist
 ```
 
-项目模式通过 `scoop pm members` 选择一个可执行 Cone，只运行一次 `scoop build --result-json`。支持 `--target`、`--target-dir`、`--macos-deployment-target`、`--locked`、`--offline`、`--frozen` 和 `-j`。可以用 `--scoop`、`--package-manager` 和 `--sysroot` 指定工具链。子进程继承当前环境，编译进度实时写到 stderr。
+项目模式通过 [scoop.project](scoop.project/README.md) 选择一个入口，运行一次 `scoop build --result-json`，随后读取对应的生产锁定图。仅在需要时使用 `scoop pm metadata --offline` 定位已准备的源码清单。支持 `--target`、`--target-dir`、`--macos-deployment-target`、`--locked`、`--offline`、`--frozen` 和 `-j`。可以用 `--scoop`、`--package-manager` 和 `--sysroot` 指定工具链。子进程继承当前环境，编译进度实时写到 stderr。
 
 ## 打包已有文件
 
@@ -110,6 +112,56 @@ scoop bundle --executable ./notes --config packaging.toml \
 
 工具会读取 Mach-O、ELF 和 PE 依赖表并递归收集私有库。可以用 `library-search-paths` 补充搜索目录。运行时动态加载的插件和数据文件需要显式映射。临时副本用于重定位和签名，保留原始文件。
 
+## 库声明和打包计划
+
+应用与库均可在 `Cone.toml` 写 `[tool.bundle]`，或用 `config` 指向带 `[bundle]` 的文件。以下是一个库的声明。
+
+```toml
+[tool.bundle]
+schema = 1
+
+[[tool.bundle.requires]]
+kind = "resource"
+from = "assets"
+when = { os = ["darwin", "linux", "windows"] }
+
+[[tool.bundle.requires]]
+kind = "license"
+from = "LICENSE"
+
+[[tool.bundle.requires]]
+kind = "library"
+provider = "ffmpeg"
+files = ["lib/libavformat.63.dylib", "lib/libavcodec.63.dylib"]
+when = { os = "darwin" }
+
+[tool.bundle.linux.deb]
+depends = ["libavformat62", "libpulse0 | libasound2t64"]
+
+[tool.bundle.linux.rpm]
+requires = ["libavformat.so.62()(64bit)", "(pulseaudio-libs or alsa-lib)"]
+```
+
+应用通过 `[[tool.bundle.providers]]` 绑定已准备好的目录，例如设置 `name = "ffmpeg"` 和 `path = "vendor/ffmpeg"`。库未指定 provider 时，`from` 和 `files` 相对声明文件。目录与链接不得越出包根或 provider 根。库发布时需将自带文件及外置配置纳入其源归档。`requires` 也支持 `document`、`framework` 和 `web`，可用 `formats = ["appimage"]` 等条件限制输出格式。`to` 仅用于单个 `from`。
+
+按应用在前、库完整坐标排序的顺序收集。deb、RPM 的每个元素是一条原始条件，仅移除首尾空白并按全文去重，AppImage 忽略这两项。库的资源相对资源根放在 `cones/<group>/<name>/`，文档与许可证分别放在 `documents/<group>/<name>/` 和 `licenses/<group>/<name>/`。应用级 `files` 保持原路径。应用控制工具、签名和安装设置。
+
+```sh
+scoop build examples/resources --release --result-json > result.json
+scoop bundle plan examples/resources --build-result result.json --json
+scoop bundle examples/resources --build-result result.json
+```
+
+`plan` 不构建、不写包。`--build-result` 读取与当前项目和锁一致的构建记录。缺少源码的产物可用 `--manifest-map paths.toml` 提供 `[manifests]` 表，键为带版本的完整坐标，值为相对该文件的清单路径。工具链的 `scoop.core` 预编译产物无需映射。只有 `--executable` 时仅收集显式配置与可扫描的二进制依赖。
+
+## Web 和 Apple SDK
+
+- `--format web` 从最终的 Wasm GC 入口收集运行时文件，输出目录含完整的 `.web`、独立的许可和文档。已有目录可传 `--executable path/to/app.web --target wasm32-unknown-wasmgc --config Bundle.toml`。资源按基名加入 `resources.json`。JavaScript 绑定、npm 包和发布由 `scoop-ui-wasm` 的工具处理。
+- `--format framework` 处理 `dynamic-library`、`native-app` 或预编译的 Apple 动态库。每个私有镜像生成独立 Framework，输出 `embed.json` 和资源。宿主按清单链接和嵌入，设置 `@executable_path/Frameworks` 并签名。`[tool.bundle.apple]` 支持 `name`、`headers`、`minimum-system-version`，`[tool.bundle.apple.names]` 将特殊文件名如 `"libcodec.2.dylib"` 映射到合法模块名。应用桥接头文件由宿主提供。
+- `--format xcframework --slice path/to/other/package` 将当前变体与已生成的另一平台 Framework 目录组合，`--slice` 可重复。需要 Xcode。每个变体须有相同的库名和适用的目标切片。
+
+完整规则、示例和后续计划见[依赖设计](docs/bundle-dependencies.md)。
+
 ## 平台工具
 
 打包前请准备对应的程序。工具从 `PATH` 选择，也可在 `[tool.bundle.tools]` 或独立配置的 `[bundle.tools]` 中按名称指定实际路径。
@@ -127,22 +179,23 @@ scoop bundle --executable ./notes --config packaging.toml \
 `--message-format json` 按行输出 `bundle` 或 `bundle-error` 记录。成功记录包含 `output` 和 `reused`。输入保持不变时复用上次结果，`--force` 强制重打包和签名。同一格式的任务按输出目录加锁，失败时保留之前的成功产物。
 
 ```sh
-scoop fmt --check .
-scoop check . --release
-scoop check . --tests --release
-scoop test . --release
-scoop build . --release
+scoop fmt --check --workspace .
+scoop check . --workspace --release
+scoop check . --workspace --tests --release
+scoop test . --workspace --release
+scoop build . --workspace --release
 python3 integration/test_bundle.py
-scoop pm package --check .
+scoop pm package -p scoop:scoop.project --check .
+python3 integration/check_candidate.py
 ```
 
 集成测试使用当前系统的打包工具，在临时目录解包和运行示例，并检查传递依赖、缓存、错误恢复与驱动输出。Linux 额外需要 `rpm2cpio` 和 `cpio`，可以设置 `SCOOP_BUNDLE_TEST_MAKENSIS` 指向 `makensis` 来编译 NSIS 测试脚本。Windows 使用 MSVC 开发者环境、7-Zip 和 Windows Installer。各平台的准备步骤见 [CI](.github/workflows/ci.yml)。
 
 ## 发布
 
-CI 在四种宿主环境运行测试，并用 Scoop PM 生成 `registry-candidate`。候选包在本地模拟的 S3 存储中验证上传、重试和冲突处理。手动运行 Release 时，输入与 `Cone.toml` 一致的标签，例如 `scoop/scoop-bundle/v0.2.0`，只生成并验证候选包。
+CI 在四种宿主环境运行测试，并用 Scoop PM 生成 `registry-candidate`。候选包在本地模拟的 S3 存储中验证上传、重试和冲突处理。手动运行 Release 时，输入与 `Cone.toml` 一致的标签，例如 `scoop/scoop.project/v0.1.0`，只生成并验证候选包。
 
-推送 `scoop/scoop-bundle/v<版本>` 标签才会向 registry 发布。Release 复用相同提交在 `main` 上通过的 CI，否则先跑完整测试。仓库 Actions 需要配置变量 `R2_ENDPOINT_URL`、`R2_BUCKET_NAME` 和密钥 `R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`。
+分别推送 `scoop/scoop.project/v<版本>` 或 `scoop/scoop-bundle/v<版本>` 标签时才会发布对应的单个归档。先发布项目库并验证公共 registry 能独立消费，再发布依赖它的工具。Release 复用相同提交在 `main` 上通过的 CI，否则先跑完整测试。仓库 Actions 需要配置变量 `R2_ENDPOINT_URL`、`R2_BUCKET_NAME` 和密钥 `R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`。
 
 ## 许可
 

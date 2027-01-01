@@ -2,11 +2,11 @@ name: Release
 
 on:
   push:
-    tags: ['scoop/scoop-bundle/v*']
+    tags: ['scoop/scoop-bundle/v*', 'scoop/scoop.project/v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Build a candidate only, e.g. scoop/scoop-bundle/v0.2.0'
+        description: 'Build a candidate only, e.g. scoop/scoop.project/v0.1.0'
         required: true
         type: string
 

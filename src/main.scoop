@@ -4,6 +4,7 @@ import scoop.cli.*
 import scoop.collections.*
 import scoop.json.*
 import scoop.platform.io.*
+import scoop.platform.fs.*
 
 private fun report(message: String, format: String = "", target: String = "") {
     println(
@@ -23,6 +24,9 @@ private fun report(message: String, format: String = "", target: String = "") {
 }
 
 private fun packageOne(input: Input, format: String, force: Boolean): Artifact {
+    if (format in ["framework", "xcframework"])
+        return packageFormat(input, format, force, ::buildFrameworks)
+    if (format == "web") return packageFormat(input, format, force, ::buildWeb)
     if (input.target.os == "darwin" && format == "app")
         return packageFormat(input, format, force, ::buildApp)
     if (input.target.os == "linux" && format in ["deb", "rpm", "appimage"])
@@ -32,14 +36,108 @@ private fun packageOne(input: Input, format: String, force: Boolean): Artifact {
     fail("format " + format + " is unavailable for " + input.target.triple)
 }
 
+private fun preview(input: Input, format: String) {
+    val d = Deployment(input, format, input.output, input.output, preview = true)
+    if (format in ["framework", "xcframework"]) {
+        val _ = buildFrameworks(d)
+    } else if (format == "web") {
+        val _ = buildWeb(d)
+    } else {
+        d.payload()
+        when (input.target.os) {
+            case "darwin" -> {
+                val _ = d.collectMach()
+            }
+
+            case "windows" -> {
+                val _ = d.collectPe()
+            }
+
+            case "linux" -> {
+                val _ = d.collectElf()
+            }
+
+            else -> fail("unsupported preview " + format)
+        }
+    }
+    println(
+        Json
+            .stringify(
+                jsonObject {
+                    add("schema", JsonValue.fromLong(1L))
+                    str("kind", "bundle-plan")
+                    add("plan", d.plan.describe())
+                    add(
+                        "loads",
+                        jsonArray {
+                            for ((from, name, dest) in d.loads)
+                                add(
+                                    jsonObject {
+                                        str("from", from)
+                                        str("name", name)
+                                        str("destination", dest)
+                                    }
+                                )
+                        }
+                    )
+                    if (d.minimum > 0L) str("minimumSystemVersion", macVersion(d.minimum))
+                    add(
+                        "files",
+                        jsonArray {
+                            for ((dest, file) in d.sources)
+                                add(
+                                    jsonObject {
+                                        str("destination", dest)
+                                        add("source", file.jsonPath())
+                                    }
+                                )
+                        }
+                    )
+                }
+            )
+    )
+}
+
 fun execute(options: Options) {
     options.validate()
     val input = prepare(options)
     val failed = ArrayList<String>()
     for (format in input.formats(options.formats)) {
         try {
+            val valid = when (format) {
+                case "app" -> input.target.os == "darwin" && input.product == "executable"
+                case "web" -> input.target.abi == "wasmgc"
+                else ->
+                    if (format in ["framework", "xcframework"])
+                        input.target.os in ["darwin", "ios"]
+                    else
+                        input.product ==
+                            "executable" &&
+                            (
+                                (
+                                    input.target.os ==
+                                        "linux" &&
+                                        format in
+                                        ["deb", "rpm", "appimage"]
+                                ) ||
+                                    (input.target.os == "windows" && format in ["msi", "nsis"])
+                            )
+            }
+            ensure(
+                valid,
+                "format " +
+                    format +
+                    " is unavailable for " +
+                    input.target.triple +
+                    " " +
+                    input.product
+            )
+            if (options.plan) {
+                preview(input, format);
+                continue
+            }
             val artifact = packageOne(input, format, options.force)
-            if (options.messages == "json") {
+            if (options.messages == "json" || options.json) {
                 println(
                     Json
                         .stringify(
@@ -62,7 +160,8 @@ fun execute(options: Options) {
         } catch (error: Exception) {
             val detail = error.message ?: "packaging failed"
             standardError.writeLine(format + ": " + detail)
-            if (options.messages == "json") report(detail, format, input.target.triple)
+            if (options.messages == "json" || options.json)
+                report(detail, format, input.target.triple)
             failed.add(format)
         }
     }
@@ -71,7 +170,7 @@ fun execute(options: Options) {
 
 fun main(args: Array<String>): Int {
     if (args.size == 2L && (args[1L] == "--version" || args[1L] == "-V")) {
-        println("scoop-bundle 0.2.0")
+        println("scoop-bundle 0.3.0")
         return 0
     }
     val parser = CliParser(
@@ -80,14 +179,18 @@ fun main(args: Array<String>): Int {
     )
     var json = false
     return try {
-        when (parser.parseCommandLine(args)) {
+        val argv = if (args.size >= 2L && args[1L] == "plan")
+            Array<String>(args.size) { if (it == 1L) "--plan" else args[it] }
+        else
+            args
+        when (parser.parseCommandLine(argv)) {
             case CliResult.HelpRequested -> {
                 print(parser.help());
                 0
             }
 
             case CliResult.Parsed(val options) -> {
-                json = options.messages == "json"
+                json = options.messages == "json" || options.json
                 execute(options)
                 0
             }

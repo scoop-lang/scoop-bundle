@@ -1,0 +1,168 @@
+package scoop.project
+
+import scoop.collections.*
+import scoop.platform.env.*
+import scoop.platform.fs.*
+import scoop.text.*
+import scoop.toml.*
+
+private fun Path.child(name: String): Path = resolve(Path.fromString(name)).normalizeLexically()
+
+private fun Path.file(): Path = child("Cone.toml")
+
+private fun relative(name: String): String {
+    val path = Path.fromString(name)
+    val parts = path.normalizeLexically().components().map { it.decodeUtf8() }.filter { it != "." }
+    if (name == "" || path.isAbsolute || ".." in parts) invalid("invalid project path " + name)
+    return if (parts.size == 0L) "." else parts.joinToString("/")
+}
+
+public struct Subproject(
+    val root: String,
+    val name: String,
+    val role: String,
+    val declaration: TomlValue
+)
+
+public struct Project(val root: String, val manifest: ConeManifest, val owner: String? = None) {
+    public val directory: Path get() = manifest.origin.parent!!
+    public fun subprojects(): List<Subproject> {
+        val result = ArrayList<Subproject>()
+        for (role in ["examples", "test-cones"]) {
+            for (v in manifest.raw.rows(role)) {
+                val path = relative(v.requireText("path"))
+                if (path == ".") invalid("expected subdirectory for " + role)
+                val name = v["name"]?.asString() ?: Path.fromString(path).fileName!!.decodeUtf8()
+                val sub = if (root == ".") path else root + "/" + path
+                if (name ==
+                    "" ||
+                    name.contains("/") ||
+                    result.any { it.root == sub || (it.role == role && it.name == name) }
+                )
+                    invalid("invalid or duplicate subproject " + sub)
+                result.add(Subproject(sub, name, role, v))
+            }
+        }
+        return result
+    }
+}
+
+private fun read(file: Path): TomlValue = document(file.readText(), file)
+
+private fun memberNames(doc: TomlValue): List<String> {
+    val names = ArrayList<String>()
+    if (doc.containsKey("cone")) names.add(".")
+    for (v in doc.section("workspace").rows("members")) {
+        val name = relative(v.asString())
+        if (name in names) invalid("duplicate workspace member " + name)
+        names.add(name)
+    }
+    return names
+}
+
+private fun load(root: Path, doc: TomlValue, selected: Path): Workspace {
+    val workspace = doc.section("workspace")
+    val shared = if (doc.containsKey("workspace"))
+        Some(WorkspaceManifest(root.file(), workspace))
+    else
+        None
+    if (doc["schema"]?.asLong() != Some(1L)) invalid(root.display() + ": expected schema 1")
+    val members = ArrayList<Project>()
+    val ids = HashSet<String>()
+    for (name in memberNames(doc)) {
+        val dir = root.child(name)
+        val table = if (name == ".") doc else read(dir.file())
+        if (name != "." && table.containsKey("workspace"))
+            invalid("nested workspace member " + name)
+        val manifest = fromDocument(table, dir.file(), shared)
+        if (!ids.add(manifest.coordinate.key.id))
+            invalid("duplicate member " + manifest.coordinate.key.id)
+        members.add(Project(name, manifest))
+    }
+    val defaults = if (workspace.containsKey("default-members"))
+        workspace.rows("default-members").map { relative(it.asString()) }
+    else if (doc.containsKey("cone")) ["."].toList() else members.map { it.root }
+    for (name in defaults) {
+        if (!members.any { it.root == name }) invalid("unknown default member " + name)
+    }
+    val current = ArrayList<Project>()
+    for (member in members) {
+        if (root == selected) {
+            if (member.root in defaults) current.add(member)
+        } else if (member.directory == selected)
+            current.add(member)
+        else {
+            for (child in member.subprojects()) {
+                if (root.child(child.root) != selected) continue
+                current
+                    .add(
+                        Project(
+                            child.root,
+                            fromDocument(read(selected.file()), selected.file(), shared),
+                            Some(member.root)
+                        )
+                    )
+            }
+        }
+    }
+    if (selected != root && current.size != 1L) invalid("ambiguous project " + selected.display())
+    return Workspace(root, shared, members, current)
+}
+
+public struct Workspace(
+    val root: Path,
+    val manifest: WorkspaceManifest?,
+    val members: List<Project>,
+    val selected: List<Project>
+) {
+    public companion object {
+        public fun open(input: Path = currentDirectory()): Workspace {
+            val path = if (input.isAbsolute)
+                input.normalizeLexically()
+            else
+                currentDirectory().resolve(input).normalizeLexically()
+            var dir = if (path.fileName?.decodeUtf8() == Some("Cone.toml")) path.parent!! else path
+            while (!dir.file().exists())
+                dir = dir.parent ?: invalid("cannot find Cone.toml for " + path.display())
+            val entry = dir
+            val doc = read(entry.file())
+            if (doc.containsKey("workspace")) return load(entry, doc, entry)
+            var owner = entry
+            var own = doc
+            var cursor = entry.parent
+            while (cursor != None) {
+                val ancestor = cursor!!
+                cursor = ancestor.parent
+                if (!ancestor.file().exists()) continue
+                val parent = read(ancestor.file())
+                if (owner ==
+                    entry &&
+                    parent.containsKey("cone") &&
+                    ["examples", "test-cones"]
+                        .any { role ->
+                            parent
+                                .rows(role)
+                                .any { ancestor.child(it.requireText("path")) == entry }
+                        }
+                ) {
+                    owner = ancestor
+                    own = parent
+                }
+                if (parent.containsKey("workspace")) {
+                    val project = owner
+                    if (memberNames(parent).any { ancestor.child(it) == project })
+                        return load(ancestor, parent, entry)
+                    break
+                }
+            }
+            return load(owner, own, entry)
+        }
+    }
+    public fun project(key: String): Project = selected
+        .find { it.manifest.coordinate.key.id == key } ?:
+        (members.find { it.manifest.coordinate.key.id == key } ?: invalid("unknown project " + key))
+    public fun readLockfile(file: Path = root.resolve(Path.fromString("Cone.lock"))): Lockfile {
+        if (!file.exists()) invalid("missing " + file.display() + ", run scoop pm resolve")
+        return Lockfile.parse(file.readText(), file)
+    }
+}

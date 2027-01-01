@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop-bundle"
-version = "0.2.0"
+version = "0.3.0"
 kind = "executable"
 description = "将 Scoop 应用、原生依赖和资源打包为 macOS、Linux 和 Windows 安装包"
 license = "MIT OR Apache-2.0"
@@ -17,7 +17,11 @@ keywords = ["bundle", "packaging", "cli"]
 [tool.install]
 subcommand = "bundle"
 
+[workspace]
+members = ["scoop.project"]
+
 [dependencies]
+"scoop:scoop.project" = { path = "scoop.project", version = "0.1.0" }
 "scoop:scoop.std" = "0.2.0"
 "scoop:scoop.platform" = "0.2.0"
 "scoop:scoop.json" = "0.2.0"

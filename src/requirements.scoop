@@ -1,0 +1,302 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.json.*
+import scoop.platform.fs.*
+import scoop.project.*
+import scoop.text.*
+import scoop.toml.*
+
+struct Declaration(
+    val owner: ConeCoordinate,
+    val chain: String,
+    val source: Path,
+    val root: Path,
+    val data: TomlValue
+)
+
+fun within(file: Path, root: Path) {
+    val base = root.canonicalize()
+    var cursor = Some(file.canonicalize())
+    while (cursor != None) {
+        if (cursor!! == base) return
+        cursor = cursor!!.parent
+    }
+    fail("path escapes " + root.display() + ": " + file.display())
+}
+
+// Library-controlled files cannot follow a link out of the authorized tree.
+private fun validateTree(file: Path, root: Path) {
+    val kind = file.metadata(false).kind
+    if (kind == FileKind.SymbolicLink) {
+        val link = file.readSymbolicLink()
+        ensure(!link.isAbsolute, "absolute packaged link " + file.display())
+        within(file, root)
+        val resolved = file.canonicalize()
+        var parent = file.parent
+        while (parent != None) {
+            ensure(parent!! != resolved, "cyclic link " + file.display())
+            parent = parent!!.parent
+        }
+    } else if (kind == FileKind.Directory) {
+        for (child in file.children())
+            validateTree(child, root)
+    } else
+        ensure(kind == FileKind.Regular, "unsupported file " + file.display())
+}
+
+private fun TomlValue.active(target: Target): Boolean {
+    val predicate = table("when")
+    var matches = true
+    for ((key, value) in predicate.members()) {
+        val fact = target.fact(key)
+        val values = conditions(value)
+        ensure(
+            values.size > 0L && values.all { v -> catalog.any { it.fact(key) == v } },
+            "invalid target condition " + key
+        )
+        if (!(fact in values)) matches = false
+    }
+    return matches
+}
+
+private fun libraryFields(data: TomlValue) {
+    data.fields("library bundle", tables = "schema requires linux")
+    ensure(data["schema"]?.asLong() == Some(1L), "library bundle.schema must be 1")
+    val linux = data.table("linux")
+    linux.fields("library linux", tables = "deb rpm")
+    linux.table("deb").fields("library linux.deb", lists = "depends")
+    linux.table("rpm").fields("library linux.rpm", lists = "requires")
+}
+
+struct Request(val source: Path, val kind: String, val dest: String, val owners: ArrayList<String>)
+
+class PackagePlan(val input: Input, val format: String) {
+    private val providers = HashMap<String, Path>()
+    val requests = LinkedHashMap<String, Request>()
+    val conditions = LinkedHashMap<String, ArrayList<String>>()
+    val watched = LinkedHashSet<Path>()
+    private val target: Target get() = input.target
+
+    fun collect() {
+        for (provider in input.config.data.items("providers")) {
+            provider.fields("provider", "name path", tables = "when")
+            val name = fileName(provider.required("name"), "provider.name")
+            val dir = input.config.resolve(provider.required("path")).normalizeLexically()
+            if (!provider.active(target)) continue
+            ensure(
+                !providers.containsKey(name) || providers[name] == Some(dir),
+                "ambiguous provider " + name
+            )
+            providers[name] = dir
+        }
+        collectTable(
+            input.config.data,
+            input.config.source,
+            input.config.source.dir(),
+            "",
+            input.origin
+        )
+        for (decl in input.declarations) {
+            try {
+                libraryFields(decl.data)
+                val prefix = fileName(decl.owner.key.group, "group") +
+                    "/" +
+                    fileName(decl.owner.key.name, "name") +
+                    "/"
+                collectTable(decl.data, decl.source, decl.root, prefix, decl.chain)
+            } catch (e: Exception) {
+                fail(
+                    decl.chain +
+                        " in " +
+                        decl.source.display() +
+                        ": " +
+                        (e.message ?: "invalid requirements")
+                )
+            }
+        }
+        for (file in input.shared)
+            request(
+                file,
+                if (file.isDir()) "framework" else "library",
+                file.leaf(),
+                "native_outputs"
+            )
+        for (file in input.resources)
+            request(file, "resource", file.leaf(), "native_outputs")
+    }
+
+    private fun collectTable(
+        data: TomlValue,
+        file: Path,
+        root: Path,
+        prefix: String,
+        chain: String
+    ) {
+        val _ = watched.add(file)
+        val source = chain + " (" + file.display() + ")"
+        if (format == "deb" || format == "rpm") {
+            val key = if (format == "deb") "depends" else "requires"
+            for (raw in data.table("linux").table(format).strings(key)) {
+                val clause = singleLine(raw, key).trim()
+                ensure(
+                    !clause.contains("\u{2028}") &&
+                        !clause.contains("\u{2029}") &&
+                        !(format == "rpm" && clause.endsWith("\\")),
+                    "invalid " + key
+                )
+                if (!conditions.containsKey(clause)) conditions[clause] = ArrayList<String>()
+                conditions[clause]!!.add(source)
+            }
+        }
+        for (item in data.items("requires")) {
+            item
+                .fields(
+                    "requires",
+                    "kind from to provider",
+                    lists = "files formats",
+                    tables = "when"
+                )
+            item.oneOf("kind", "library framework resource document license web")
+            val kind = item.required("kind")
+            val one = item.containsKey("from")
+            ensure(
+                one != item.containsKey("files") && (one || !item.containsKey("to")),
+                "requires needs from or files, to requires from"
+            )
+            val files = if (one) [item.required("from")].toList() else item.strings("files")
+            ensure(files.size > 0L, "empty requires.files")
+            val formats = item.strings("formats")
+            ensure(
+                formats
+                    .all {
+                        it in
+                            [
+                                "deb",
+                                "rpm",
+                                "appimage",
+                                "app",
+                                "msi",
+                                "nsis",
+                                "web",
+                                "framework",
+                                "xcframework"
+                            ]
+                    },
+                "unknown requires format"
+            )
+            if (!item.active(target) || (item.containsKey("formats") && !(format in formats)))
+                continue
+            val provider = item.string("provider")
+            val base = if (provider == None)
+                file.dir()
+            else
+                providers[provider!!] ?: fail("missing provider " + provider!! + " for " + source)
+            for (name in files) {
+                val from = base.at(relativeDestination(name))
+                ensure(from.exists(), "missing " + from.display() + " for " + source)
+                within(from, if (provider == None) root else base)
+                val actual = from.canonicalize()
+                val dest = relativeDestination(item.string("to") ?: from.leaf())
+                if (kind == "framework")
+                    ensure(
+                        (target.os == "darwin" || target.os == "ios") &&
+                            actual.isDir() &&
+                            dest.endsWith(".framework") &&
+                            !dest.contains("/"),
+                        "expected an Apple .framework"
+                    )
+                if (kind == "library")
+                    ensure(
+                        actual.isFile() && !dest.contains("/") && format != "web",
+                        "expected a shared library file"
+                    )
+                if (kind == "web")
+                    ensure(
+                        format == "web" && actual.isDir() && dest.endsWith(".web"),
+                        "expected .web directory"
+                    )
+                validateTree(actual, actual)
+                val _ = watched.add(from)
+                val relative = when (kind) {
+                    case "document" -> "documents/" + prefix + dest
+                    case "license" -> "licenses/" + prefix + dest
+                    case "resource" ->
+                        if (prefix == "" || format == "web") dest else "cones/" + prefix + dest
+                    else -> dest
+                }
+                request(actual, kind, relative, source)
+            }
+        }
+    }
+    private fun request(file: Path, kind: String, dest: String, source: String) {
+        val key = kind + "/" + dest
+        if (requests.containsKey(key)) {
+            val prev = requests[key]!!
+            ensure(
+                prev.source.canonicalize() == file.canonicalize(),
+                "conflicting " + key + " from " + prev.owners.joinToString(", ") + " and " + source
+            )
+            prev.owners.add(source)
+        } else {
+            val owners = ArrayList<String>()
+            owners.add(source)
+            requests[key] = Request(file, kind, dest, owners)
+        }
+    }
+
+    fun describe(): JsonValue {
+        val plan = this
+        return jsonObject {
+            str("root", plan.input.origin)
+            str("format", plan.format)
+            str("target", plan.target.triple)
+            str("profile", plan.input.profile)
+            str("product", plan.input.product)
+            add(
+                "requirements",
+                jsonArray {
+                    for ((_, item) in plan.requests)
+                        add(
+                            jsonObject {
+                                str("kind", item.kind)
+                                add("source", item.source.jsonPath())
+                                str("to", item.dest)
+                                add(
+                                    "origins",
+                                    jsonArray {
+                                        for (name in item.owners)
+                                            add(JsonValue.fromString(name))
+                                    }
+                                )
+                            }
+                        )
+                }
+            )
+            add(
+                "conditions",
+                jsonArray {
+                    for ((clause, owners) in plan.conditions)
+                        add(
+                            jsonObject {
+                                str("value", clause)
+                                add(
+                                    "origins",
+                                    jsonArray {
+                                        for (name in owners)
+                                            add(JsonValue.fromString(name))
+                                    }
+                                )
+                            }
+                        )
+                }
+            )
+        }
+    }
+}
+
+fun Input.plan(format: String): PackagePlan {
+    val result = PackagePlan(this, format)
+    result.collect()
+    return result
+}
