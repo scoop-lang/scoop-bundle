@@ -11,6 +11,8 @@ class MachImage(val source: Path, val dest: String, val kind: Long, val universa
     val rpaths = ArrayList<String>()
     var signed = false
     var minimum = 0L
+    var platform = 0L
+    var identity = ""
     val changes = LinkedHashMap<String, String>()
 }
 
@@ -37,7 +39,7 @@ private fun machString(b: Binary, at: Long, length: Long): String {
     return b.cString(at + start, at + length)
 }
 
-fun inspectMach(source: Path, dest: String, arch: String): MachImage? {
+fun inspectMach(source: Path, dest: String, arch: String, platform: Long = 1L): MachImage? {
     val header = source.header(4L)
     if (header.size !=
         4L ||
@@ -65,8 +67,19 @@ fun inspectMach(source: Path, dest: String, arch: String): MachImage? {
         val cmd = b.u32(pos) and 0x7fffffffL
         val length = b.u32(pos + 4L)
         ensure(length >= 8L && pos + length <= end, "invalid Mach-O load command")
-        if (cmd == 0x32L || cmd == 0x24L) {
-            if (cmd == 0x32L) ensure(b.u32(pos + 8L) == 1L, b.label + " is not built for macOS")
+        if (cmd == 0xdL)
+            image.identity = machString(b, pos, length)
+        else if (cmd == 0x32L || cmd == 0x24L || cmd == 0x25L) {
+            image.platform = if (cmd == 0x32L) b.u32(pos + 8L) else if (cmd == 0x24L) 1L else 2L
+            ensure(
+                platform == 0L || image.platform == platform,
+                b.label +
+                    " has wrong Apple platform (expected " +
+                    platform.toString() +
+                    ", found " +
+                    image.platform.toString() +
+                    ")"
+            )
             val version = b.u32(pos + (if (cmd == 0x32L) 12L else 8L))
             if (version > image.minimum) image.minimum = version
         } else if (cmd in [0xcL, 0x18L, 0x1fL, 0x20L, 0x23L]) {
@@ -80,7 +93,7 @@ fun inspectMach(source: Path, dest: String, arch: String): MachImage? {
     return Some(image)
 }
 
-private fun expandMach(text: String, loader: Path, exe: Path): Path? {
+fun expandMach(text: String, loader: Path, exe: Path): Path? {
     if (text == "@loader_path") return Some(loader)
     if (text == "@executable_path") return Some(exe)
     if (text.startsWith("@loader_path/")) return Some(loader.at(text.substringAfter("/")))
@@ -97,7 +110,8 @@ private fun Deployment.resolveMach(
 ): String? {
     val name = load.name
     val basename = baseOf(name)
-    val matches = known.filter { it.kind == 6L && it.source.leaf() == basename }
+    val matches = known
+        .filter { it.kind == 6L && (it.source.leaf() == basename || baseOf(it.dest) == basename) }
     ensure(
         matches.map { it.source.canonicalize() }.distinct().size <= 1L,
         "ambiguous private dependency " + name
@@ -174,11 +188,15 @@ fun Deployment.collectMach(): List<MachImage> {
         val main = found.find { it.dest == mainDest && it.kind == 2L } ?:
             fail("main executable is not a compatible Mach-O executable image")
         val image = found[index]
+        if (image.minimum > minimum) minimum = image.minimum
         for (load in image.loads) {
             if (load.name.startsWith("/System/Library/") || load.name.startsWith("/usr/lib/"))
                 continue
             val targetName = resolveMach(image, main, load, found)
-            if (targetName != None) image.changes[load.name] = targetName!!
+            if (targetName != None) {
+                image.changes[load.name] = targetName!!
+                loads.add((image.dest, load.name, targetName!!))
+            }
         }
         index += 1L
     }

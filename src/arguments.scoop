@@ -18,8 +18,25 @@ struct Options(
     @CliOption(names = ["--config"], help = "External [bundle] TOML file") val config: String?,
     @CliOption(
         names = ["--format"],
-        help = "app, deb, rpm, appimage, nsis or msi (repeatable)"
+        help = "app, deb, rpm, appimage, nsis, msi, web, framework or xcframework (repeatable)"
     ) val formats: Array<String> = [],
+    @CliOption(
+        names = ["--build-result"],
+        help = "Read an existing --result-json record instead of building"
+    ) val record: String?,
+    @CliOption(
+        names = ["--manifest-map"],
+        help = "TOML [manifests] mapping coordinates to prepared Cone.toml files"
+    ) val manifestMap: String?,
+    @CliOption(
+        names = ["--slice"],
+        help = "Additional built .framework for xcframework (repeatable)"
+    ) val slices: Array<String> = [],
+    @CliFlag(
+        names = ["--plan"],
+        help = "Inspect existing inputs without packaging"
+    ) val plan: Boolean = false,
+    @CliFlag(names = ["--json"], help = "Emit machine-readable results") val json: Boolean = false,
     @CliOption(names = ["--profile"], help = "debug or release (default)") val profile: String?,
     @CliOption(names = ["--target"]) val target: String?,
     @CliOption(names = ["--macos-deployment-target"]) val deployment: String?,
@@ -46,6 +63,10 @@ struct Options(
         if ((jobs ?: 1) < 1) usage("--jobs must be positive")
         if (profile != None && profile != Some("debug") && profile != Some("release"))
             usage("--profile requires debug or release")
+        if (plan && executable == None && record == None)
+            usage("plan requires --build-result or --executable")
+        if (executable != None && (record != None || manifestMap != None))
+            usage("--executable conflicts with project inputs")
         if (executable != None) {
             if (target == None || config == None)
                 usage("--executable requires --target and --config")

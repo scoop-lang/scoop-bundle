@@ -1,0 +1,382 @@
+package scoop.bundle
+
+import scoop.collections.*
+import scoop.json.*
+import scoop.platform.fs.*
+import scoop.text.*
+import scoop.toml.*
+
+private struct Framework(
+    val name: String,
+    val image: MachImage,
+    val original: Path?,
+    val binary: String
+) {
+    val folder: String get() = name + ".framework"
+    val id: String get() = "@rpath/" + binary
+}
+
+private fun Target.platform(): Long = when (os) {
+    case "darwin" -> 1L
+    case "ios" -> if (abi == "simulator") 7L else 2L
+    else -> fail("Apple frameworks require an Apple target")
+}
+
+private fun appleName(value: String): String {
+    ensure(
+        value !=
+            "" &&
+            (alpha(value.getCharAt(0L)) || value.startsWith("_")) &&
+            value.all { alpha(it) || digit(it) || it == '_' },
+        "invalid framework name " + value + "; specify [bundle.apple.names]"
+    )
+    return value
+}
+
+private fun frameworkRoot(file: Path): Path? {
+    var dir = file
+    while (dir.parent != None) {
+        if (dir.leaf().endsWith(".framework")) return Some(dir)
+        dir = dir.dir()
+    }
+    return None
+}
+
+private class Frameworks(val d: Deployment) {
+    val frameworks = ArrayList<Framework>()
+    private val names = d.config.data.table("apple").table("names")
+    private val aliases = HashMap<String, Framework>()
+
+    private fun alias(key: String, fw: Framework) {
+        if (key == "") return
+        ensure(
+            !aliases.containsKey(key) || aliases[key]!!.image.source == fw.image.source,
+            "ambiguous private image " + key
+        )
+        aliases[key] = fw
+    }
+
+    fun include(source: Path, preferred: String): Framework {
+        val existing = frameworkRoot(source)
+        val file = if (existing != None) {
+            val dir = existing!!
+            val name = dir.leaf().substringBefore(".framework")
+            ensure(
+                dir.isDir() && dir.at(name).isFile(),
+                "missing framework binary in " + dir.display()
+            )
+            dir.at(name)
+        } else
+            source
+        val resolved = file.canonicalize()
+        for (fw in frameworks) {
+            if (fw.image.source == resolved) return fw
+        }
+        val base = if (existing != None)
+            existing!!.leaf().substringBefore(".framework")
+        else if (preferred == "") file.leaf() else preferred
+        val stem = if (base.endsWith(".dylib")) base.substringBefore(".dylib") else base
+        val derived = if (stem.startsWith("lib") && existing == None) stem.substring(3L) else stem
+        val name = appleName(if (existing != None) base else names.string(file.leaf()) ?: derived)
+        ensure(
+            !frameworks.any { it.name.lowercaseAscii() == name.lowercaseAscii() },
+            "framework name collision " + name
+        )
+        val location = name +
+            ".framework/" +
+            (if (d.target.os == "darwin") "Versions/A/" else "") +
+            name
+        val image = inspectMach(resolved, location, d.target.arch, d.target.platform()) ?:
+            fail("expected a dynamic Mach-O library: " + file.display())
+        ensure(
+            image.kind == 6L && image.platform != 0L && image.identity != "",
+            "expected a linked dylib with platform and install name: " + file.display()
+        )
+        val fw = Framework(name, image, existing, location)
+        frameworks.add(fw)
+        alias(file.leaf(), fw)
+        alias(image.identity, fw)
+        alias(baseOf(image.identity), fw)
+        alias(fw.id, fw)
+        return fw
+    }
+
+    private fun resolve(image: MachImage, load: Dylib): Framework? {
+        val id = load.name
+        if (id.startsWith("/usr/lib/") ||
+            id.startsWith("/System/Library/") ||
+            id.startsWith("@rpath/libswift")
+        )
+            return None
+        if (aliases.containsKey(id)) return aliases[id]
+        val exe = d.input.executable.dir()
+        val from = image.source.dir()
+        val candidates = ArrayList<Path>()
+        if (id.startsWith("@rpath/")) {
+            val suffix = id.substringAfter("@rpath/")
+            for (owner in [image, frameworks[0L].image]) {
+                for (rpath in owner.rpaths) {
+                    val dir = expandMach(rpath, owner.source.dir(), exe)
+                    if (dir != None) candidates.add(dir!!.at(suffix))
+                }
+            }
+            for (dir in d.config.libraries)
+                candidates.add(dir.at(suffix))
+            candidates.add(from.at(suffix))
+            candidates.add(exe.at(suffix))
+        } else {
+            val path = expandMach(id, from, exe)
+            if (path != None) candidates.add(path!!)
+        }
+        for (dir in d.config.libraries)
+            candidates.add(dir.at(baseOf(id)))
+        for (file in candidates) {
+            d.inputs.watch(file)
+            if (file.isFile()) return Some(include(file, ""))
+        }
+        if (aliases.containsKey(baseOf(id))) return aliases[baseOf(id)]
+        if (load.weak) return None
+        fail(image.source.display() + ": missing private dependency " + id)
+    }
+
+    fun scan() {
+        var i = 0L
+        while (i < frameworks.size) {
+            val image = frameworks[i].image
+            for (load in image.loads) {
+                val fw = resolve(image, load)
+                if (fw?.id != None) {
+                    image.changes[load.name] = fw!!.id
+                    d.loads.add((image.dest, load.name, fw!!.binary))
+                }
+            }
+            i += 1L
+        }
+    }
+}
+
+private fun Deployment.frameworkInfo(fw: Framework, minimum: Long): String {
+    val platform = when (target.platform()) {
+        case 1L -> "MacOSX"
+        case 2L -> "iPhoneOS"
+        else -> "iPhoneSimulator"
+    }
+    val minimumKey = if (target.os == "ios") "MinimumOSVersion" else "LSMinimumSystemVersion"
+    val pairs = LinkedHashMap<String, String>()
+    pairs["CFBundleName"] = fw.name
+    pairs["CFBundleExecutable"] = fw.name
+    pairs["CFBundlePackageType"] = "FMWK"
+    pairs["CFBundleIdentifier"] = (config.id + "." + fw.name.replace("_", "-"))
+    pairs["CFBundleInfoDictionaryVersion"] = "6.0"
+    pairs["CFBundleShortVersionString"] = config.baseVersion
+    pairs["CFBundleVersion"] = (config.mac.string("build-version") ?: config.baseVersion)
+    pairs[minimumKey] = macVersion(minimum)
+    var text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n"
+    for ((key, value) in pairs)
+        text += "<key>" + key + "</key><string>" + xml(value) + "</string>\n"
+    return text +
+        "<key>CFBundleSupportedPlatforms</key><array><string>" +
+        platform +
+        "</string></array></dict></plist>\n"
+}
+
+private fun Deployment.stage(fw: Framework, primary: Boolean, minimum: Long) {
+    val image = fw.image
+    val mac = target.os == "darwin"
+    val folder = fw.folder
+    if (fw.original != None) {
+        val original = fw.original!!
+        within(image.source, original)
+        ensure(!original.at("Frameworks").exists(), "nested Frameworks are not supported")
+        ensure(
+            original.at(if (mac) "Resources/Info.plist" else "Info.plist").isFile(),
+            "missing Info.plist in " + original.display()
+        )
+        add(original, folder)
+    } else {
+        add(image.source, fw.binary, true)
+        if (!preview) {
+            val base = parentOf(fw.binary)
+            val info = base + (if (mac) "/Resources/Info.plist" else "/Info.plist")
+            generated(info).writeText(frameworkInfo(fw, minimum))
+            if (mac) {
+                link(folder + "/Versions/Current", "A")
+                link(folder + "/" + fw.name, "Versions/Current/" + fw.name)
+                link(folder + "/Resources", "Versions/Current/Resources")
+            }
+            if (primary) {
+                val headers = config
+                    .data
+                    .table("apple")
+                    .strings("headers")
+                    .map { config.resolve(it) }
+                    .toMutableList()
+                if (input.header != None) headers.add(input.header!!)
+                if (headers.size > 0L) {
+                    var module = "framework module " + fw.name + " {\n"
+                    for (file in headers.distinct()) {
+                        val leaf = fileName(file.leaf(), "header")
+                        ensure(!leaf.contains("\""), "invalid header name")
+                        add(file, base + "/Headers/" + leaf)
+                        module += "  header \"" + leaf + "\"\n"
+                    }
+                    generated(base + "/Modules/module.modulemap")
+                        .writeText(module + "  export *\n}\n")
+                    if (mac) {
+                        link(folder + "/Headers", "Versions/Current/Headers")
+                        link(folder + "/Modules", "Versions/Current/Modules")
+                    }
+                }
+            }
+        }
+    }
+    if (preview) return
+    val staged = root.at(fw.binary)
+    val binary = staged.decodeUtf8()
+    ensure(staged.isFile(), "missing staged image " + binary)
+    tools.run("chmod", ["u+wx", binary])
+    if (image.universal)
+        tools
+            .run(
+                "lipo",
+                [
+                    "-thin",
+                    if (target.arch == "aarch64") "arm64" else "x86_64",
+                    binary,
+                    "-output",
+                    binary
+                ]
+            )
+    if (image.signed) tools.run("codesign", ["--remove-signature", binary])
+    val args = ArrayList<String>()
+    args.addAll(["-id", fw.id])
+    for ((before, after) in image.changes)
+        if (before != after) args.addAll(["-change", before, after])
+    for (rpath in image.rpaths.distinct())
+        args.addAll(["-delete_rpath", rpath])
+    args.add(binary)
+    tools.run("install_name_tool", args)
+    val check = inspectMach(staged, fw.binary, target.arch, target.platform())!!
+    ensure(
+        check.identity ==
+            fw.id &&
+            image.changes.values.all { id -> check.loads.any { it.name == id } },
+        "unresolved framework references in " + binary
+    )
+}
+
+private fun Deployment.extraSlice(path: Path) {
+    val kind = path.metadata(false).kind
+    if (kind == FileKind.Directory) {
+        inputs.watch(path)
+        for (item in path.children())
+            extraSlice(item)
+    } else
+        inputs.content(path)
+}
+
+private fun Deployment.combine(fw: Framework) {
+    val args = ArrayList<String>()
+    args.addAll(["-create-xcframework", "-framework", root.at(fw.folder).decodeUtf8()])
+    val platforms = HashSet<Long>()
+    val _ = platforms.add(fw.image.platform)
+    for (slice in input.slices) {
+        val dir = if (slice.leaf().endsWith(".framework"))
+            slice.dir().at(fw.folder)
+        else
+            slice.at(fw.folder)
+        val image = inspectMach(dir.at(fw.name), fw.binary, target.arch, 0L) ?:
+            fail("invalid slice " + dir.display())
+        ensure(
+            image.kind == 6L && image.platform in [1L, 2L, 7L] && platforms.add(image.platform),
+            "duplicate or incompatible slice " + dir.display()
+        )
+        extraSlice(dir)
+        args.addAll(["-framework", dir.decodeUtf8()])
+    }
+    ensure(platforms.size >= 2L, "xcframework requires at least one additional --slice")
+    args.addAll(["-output", root.at(fw.name + ".xcframework").decodeUtf8()])
+    if (!preview) {
+        tools.run("xcodebuild", args)
+        root.at(fw.folder).deleteRecursively()
+    }
+}
+
+fun buildFrameworks(d: Deployment): String {
+    val apple = d.config.data.table("apple")
+    apple.fields("apple", "name minimum-system-version", lists = "headers", tables = "names")
+    val group = Frameworks(d)
+    val main = group
+        .include(
+            d.input.executable,
+            apple.string("name") ?:
+                (if (d.input.product == "native-app") "ScoopApp" else d.config.name)
+        )
+    if (!d.preview) d.root.createDirectory()
+    for ((_, item) in d.plan.requests) {
+        if (item.kind in ["framework", "library"]) {
+            val _ = group.include(item.source, item.dest)
+        } else
+            d.add(item.source, "Resources/" + item.dest)
+    }
+    for (item in d.config.files) {
+        if (!item.matches(d.target)) continue
+        if (item.kind in ["framework", "library"]) {
+            val _ = group.include(item.source, item.dest)
+        } else {
+            ensure(item.kind == "resource", "expected framework, library or resource")
+            d.add(item.source, "Resources/" + item.dest)
+        }
+    }
+    group.scan()
+    var minimum = 0L
+    for (fw in group.frameworks)
+        if (fw.image.minimum > minimum) minimum = fw.image.minimum
+    val requested = apple.string("minimum-system-version")
+    if (requested != None) {
+        val nums = numericVersion(requested!!, "minimum-system-version", 3L).toMutableList()
+        while (nums.size < 3L)
+            nums.add(0L)
+        val value = nums[0L] * 65536L + nums[1L] * 256L + nums[2L]
+        ensure(value >= minimum, "frameworks require at least " + macVersion(minimum))
+        minimum = value
+    }
+    d.minimum = minimum
+    for (fw in group.frameworks)
+        d.stage(fw, fw.name == main.name, minimum)
+    val xc = d.format == "xcframework"
+    if (xc)
+        for (fw in group.frameworks)
+            d.combine(fw)
+    if (!d.preview) {
+        val manifest = jsonObject {
+            add("schema", JsonValue.fromLong(1L))
+            str("target", d.target.triple)
+            str("runpath", "@executable_path/Frameworks")
+            add(
+                "frameworks",
+                jsonArray {
+                    for (fw in group.frameworks)
+                        add(
+                            jsonObject {
+                                str("name", fw.name)
+                                str("path", if (xc) fw.name + ".xcframework" else fw.folder)
+                                add("link", JsonValue.fromBoolean(fw.name == main.name))
+                                add("embed", JsonValue.fromBoolean(true))
+                                add("codeSignOnCopy", JsonValue.fromBoolean(true))
+                            }
+                        )
+                }
+            )
+            add(
+                "resources",
+                jsonArray {
+                    for (dest in d.sources.keys)
+                        if (dest.startsWith("Resources/")) add(JsonValue.fromString(dest))
+                }
+            )
+        }
+        d.generated("embed.json").writeText(Json.stringify(manifest))
+    }
+    return "package"
+}

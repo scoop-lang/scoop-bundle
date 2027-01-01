@@ -1,0 +1,132 @@
+package scoop.project
+
+import scoop.collections.*
+import scoop.platform.fs.*
+import scoop.test.*
+import scoop.text.*
+import scoop.toml.*
+
+private val origin: Path get() = Path.fromString("workspace/Cone.lock")
+
+private fun entry(name: String, deps: String = "", tests: String = ""): String =
+    "[[resolutions.nodes]]\ncoordinate='org:" +
+        name +
+        ":1.0.0'\nkind='library'\nsource={kind='path',path='../" +
+        name +
+        "'}\ndependencies=[" +
+        deps +
+        "]\ntest-dependencies=[" +
+        tests +
+        "]\n"
+
+private val key = ResolutionKey("app", "test", "host")
+
+private val header =
+    "format=2\n[[resolutions]]\nroot='app'\npurpose='test'\ntarget='host'\nroot-coordinate='org:a:1.0.0'\n"
+
+@Test
+private class ProjectTests {
+    @Test
+    fun manifest() {
+        val ws = WorkspaceManifest
+            .parse(
+                "schema=1\n[workspace.cone]\ngroup='example'\nversion='1.0.0'\n[workspace.dependencies]\n'g:dep'={path='dep'}",
+                origin
+            )
+        val doc = ConeManifest
+            .parse(
+                "schema=1\n[cone]\nname='lib'\nkind='library'\ngroup={workspace=true}\nversion={workspace=true}\n[dependencies]\n'g:dep'={workspace=true,when={os='linux'}}\n[tool.example]\na=42",
+                Path.fromString("lib/Cone.toml"),
+                Some(ws)
+            )
+        assertEquals("example:lib:1.0.0", doc.coordinate.id)
+        assertEquals(42L, doc.tool("example")!!["a"]!!.asLong())
+        assertEquals(origin, doc.dependencies[0L].definition)
+        assertEquals("dep", doc.dependencies[0L].value["path"]!!.asString())
+        assertEquals("linux", doc.dependencies[0L].value["when"]!!["os"]!!.asString())
+    }
+    @Test
+    fun graph() {
+        val rows = entry("a", "'org:c:1.0.0','org:b:1.0.0'", "'org:t:1.0.0'") +
+            entry("c", "'org:d:1.0.0'") +
+            entry("b", "'org:d:1.0.0'") +
+            entry("d") +
+            entry("t")
+        val lock = Lockfile.parse(header + rows, origin)
+        val g = lock.graph(key)
+        assertEquals(3L, g.transitiveDependencies(g.root).size)
+        assertEquals(4L, g.transitiveDependencies(g.root, true).size)
+        assertEquals(3L, g.transitiveDependents("org:d:1.0.0").size)
+        assertEquals("org:b:1.0.0", g.shortestPath(g.root, "org:d:1.0.0")[1L])
+        assertEquals("org:d:1.0.0", g.topologicalOrder()[0L])
+        assertEquals(Path.fromString("a"), g.node(g.root).source.path!!)
+        val _ = assertFailsWith<ProjectError> {
+            val _ = lock.graph(ResolutionKey("app", "production", "host"))
+        }
+    }
+    @Test
+    fun isolatedGenerator() {
+        val tool =
+            "[resolutions.nodes.build-dependencies.codegen]\nroot='.'\npurpose='production'\ntarget='host'\nroot-coordinate='org:tool:1.0.0'\n" +
+                entry("tool")
+                    .replace(
+                        "resolutions.nodes",
+                        "resolutions.nodes.build-dependencies.codegen.nodes"
+                    )
+        val g = Lockfile.parse(header + entry("a") + tool, origin).graph(key)
+        assertEquals(1L, g.nodes.size)
+        assertFalse(g.contains("org:tool:1.0.0"))
+        assertEquals("org:tool:1.0.0", g.buildDependencies(g.root)["codegen"]!!.root)
+    }
+
+    @Test
+    fun workspaceDiscovery() {
+        val dir = createTempDirectory()
+        try {
+            val member = dir.resolve(Path.fromString("lib"))
+            val demo = member.resolve(Path.fromString("examples/demo"))
+            demo.createDirectories()
+            val ws =
+                "[workspace]\nmembers=['lib']\n[workspace.cone]\ngroup='org'\nversion='1.0.0'\n"
+            val cone = "[cone]\nkind='library'\nversion={workspace=true}\ngroup={workspace=true}\n"
+            val file = Path.fromString("Cone.toml")
+            dir.resolve(file).writeText("schema=1\n" + ws)
+            member
+                .resolve(file)
+                .writeText(
+                    "schema=1\n" + cone + "name='member'\n[[examples]]\npath='examples/demo'\n"
+                )
+            demo.resolve(file).writeText("schema=1\n" + cone + "name='demo'\n")
+            val virtual = Workspace.open(dir)
+            assertEquals(1L, virtual.members.size)
+            assertEquals("org:member:1.0.0", virtual.selected[0L].manifest.coordinate.id)
+            assertEquals("lib/examples/demo", Workspace.open(demo).selected[0L].root)
+            val _ = assertFailsWith<ProjectError> { val _ = virtual.readLockfile() }
+            dir
+                .resolve(file)
+                .writeText(
+                    "schema=1\n[cone]\nname='root'\ngroup='org'\nversion='1.0.0'\nkind='executable'\n" +
+                        ws
+                )
+            assertEquals(".", Workspace.open(dir).selected[0L].root)
+            assertEquals("lib", Workspace.open(member).selected[0L].root)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun malformed() {
+        for (
+            rows in [
+                entry("a", "'org:b:1.0.0'"),
+                entry("a", "'org:a:1.0.0'"),
+                entry("a") + entry("a"),
+                entry("a") + entry("t")
+            ]
+        ) {
+            val _ = assertFailsWith<ProjectError> { val _ = Lockfile.parse(header + rows, origin) }
+        }
+        val _ = assertFailsWith<ProjectError> { val _ = Lockfile.parse("format=3", origin) }
+    }
+}

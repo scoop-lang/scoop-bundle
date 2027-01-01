@@ -1,0 +1,227 @@
+package scoop.project
+
+import scoop.collections.*
+import scoop.platform.fs.*
+import scoop.text.*
+import scoop.toml.*
+
+public struct ResolutionKey(val root: String, val purpose: String, val target: String)
+
+public struct LockedSource(val kind: String, val data: TomlValue, val path: Path?)
+
+public struct LockedNode(
+    val coordinate: ConeCoordinate,
+    val kind: String,
+    val source: LockedSource,
+    val dependencies: List<String>,
+    val testDependencies: List<String>,
+    val generators: Map<String, LockedResolution>
+) {
+    public val id: String get() = coordinate.id
+}
+
+/** Each resolution, including each host generator, has its own coordinate namespace. */
+public class LockedResolution internal constructor(
+    public val key: ResolutionKey,
+    public val root: String,
+    public val nodes: Map<String, LockedNode>
+) {
+    private val reverse = HashMap<String, ArrayList<String>>()
+
+    internal fun validate() {
+        if (!contains(root)) invalid("missing locked root " + root)
+        for ((id, node) in nodes) {
+            if (node.testDependencies.size > 0L && (key.purpose != "test" || id != root))
+                invalid("unexpected test dependencies on " + id)
+            reverse[id] = ArrayList<String>()
+        }
+        for ((id, _) in nodes) {
+            for (to in directDependencies(id, true)) {
+                if (!contains(to)) invalid("dangling dependency " + id + " -> " + to)
+                reverse[to]!!.add(id)
+            }
+        }
+        val _ = topologicalOrder(true)
+        if (transitiveDependencies(root, true).size + 1L != nodes.size)
+            invalid("unreachable nodes in " + root)
+    }
+    public fun find(id: String): LockedNode? = nodes[id]
+    public fun contains(id: String): Boolean = nodes.containsKey(id)
+    public fun node(id: String): LockedNode = nodes[id] ?: invalid("missing locked node " + id)
+    public fun buildDependencies(id: String): Map<String, LockedResolution> = node(id).generators
+    public fun directDependencies(id: String, tests: Boolean = false): List<String> {
+        val n = node(id)
+        if (!tests || n.testDependencies.size == 0L) return n.dependencies
+        val edges = n.dependencies.toMutableList()
+        edges.addAll(n.testDependencies)
+        return edges.distinct().sortedBy { it }
+    }
+    public fun dependents(id: String, tests: Boolean = false): List<String> {
+        val edges = reverse[id] ?: invalid("missing locked node " + id)
+        return edges.filter { tests || id in node(it).dependencies }.sortedBy { it }
+    }
+    private fun visit(id: String, backward: Boolean, tests: Boolean): Map<String, String> {
+        val _ = node(id)
+        val parents = LinkedHashMap<String, String>()
+        val queue = ArrayList<String>()
+        queue.add(id)
+        var pos = 0L
+        while (pos < queue.size) {
+            val from = queue[pos]
+            pos += 1L
+            val edges = if (backward) dependents(from, tests) else directDependencies(from, tests)
+            for (to in edges) {
+                if (to == id || parents.containsKey(to)) continue
+                parents[to] = from
+                queue.add(to)
+            }
+        }
+        return parents
+    }
+    public fun transitiveDependencies(id: String, tests: Boolean = false): List<String> = visit(
+        id,
+        false,
+        tests
+    )
+        .keys
+        .toList()
+    public fun transitiveDependents(id: String, tests: Boolean = false): List<String> = visit(
+        id,
+        true,
+        tests
+    )
+        .keys
+        .toList()
+    public fun shortestPath(from: String, to: String, tests: Boolean = false): List<String> {
+        val parents = visit(from, false, tests)
+        val path = ArrayList<String>()
+        var id = to
+        while (id != from) {
+            path.add(id)
+            id = parents[id] ?: return []
+        }
+        path.add(from)
+        return path.reversed()
+    }
+
+    public fun topologicalOrder(tests: Boolean = false): List<String> {
+        val pending = HashMap<String, Long>()
+        var ready = ArrayList<String>()
+        for (id in nodes.keys) {
+            val count = directDependencies(id, tests).size
+            if (count == 0L) ready.add(id)
+            pending[id] = count
+        }
+        val result = ArrayList<String>()
+        while (ready.size > 0L) {
+            val layer = ready.sortedBy { it }
+            ready = ArrayList<String>()
+            for (id in layer) {
+                result.add(id)
+                for (next in dependents(id, tests)) {
+                    val n = pending[next]!! - 1L
+                    pending[next] = n
+                    if (n == 0L) ready.add(next)
+                }
+            }
+        }
+        if (result.size != nodes.size) invalid("dependency cycle in " + root)
+        return result
+    }
+}
+
+private fun source(data: TomlValue, dir: Path): LockedSource {
+    val kind = data.requireText("kind")
+    val required = when (kind) {
+        case "path" -> "path"
+        case "artifact" -> "path"
+        case "git" -> "git commit subdir"
+        case "registry" -> "registry archive sha256"
+        case "sysroot" -> "name"
+        else -> invalid("invalid locked source " + kind)
+    }
+    for (key in required.split(" ")) {
+        val _ = data.requireText(key)
+    }
+    val path = if (required == "path")
+        Some(dir.resolve(Path.fromString(data.requireText("path"))).normalizeLexically())
+    else
+        None
+    return LockedSource(kind, data, path)
+}
+
+private fun edges(row: TomlValue, key: String): List<String> {
+    val ids = (row[key] ?: invalid("missing " + key)).elements().map { it.asString() }
+    if (ids.size != ids.distinct().size) invalid("duplicate edge in " + key)
+    return ids.sortedBy { it }
+}
+
+private fun parseGraph(row: TomlValue, dir: Path): LockedResolution {
+    val key = ResolutionKey(
+        row.requireText("root"),
+        row.requireText("purpose"),
+        row.requireText("target")
+    )
+    if (!(key.purpose in ["production", "test"])) invalid("invalid purpose " + key.purpose)
+    val nodes = LinkedHashMap<String, LockedNode>()
+    for (item in row.rows("nodes")) {
+        val id = ConeCoordinate.parse(item.requireText("coordinate"))
+        if (nodes.containsKey(id.id)) invalid("duplicate node " + id.id)
+        val generators = LinkedHashMap<String, LockedResolution>()
+        for ((name, graph) in item.section("build-dependencies").members()) {
+            val tool = parseGraph(graph, dir)
+            if (tool.key.purpose != "production") invalid("expected production generator " + name)
+            generators[name] = tool
+        }
+        nodes[id.id] = LockedNode(
+            id, item.requireText("kind"), source(item.section("source"), dir),
+            edges(item, "dependencies"), edges(item, "test-dependencies"), generators
+        )
+    }
+    val graph = LockedResolution(key, row.requireText("root-coordinate"), nodes)
+    graph.validate()
+    return graph
+}
+
+public struct Lockfile(val origin: Path, val resolutions: List<LockedResolution>) {
+    public companion object {
+        public fun parse(text: String, origin: Path): Lockfile {
+            val doc = document(text, origin)
+            if (doc["format"]?.asLong() != Some(2L))
+                invalid(origin.display() + ": expected Cone.lock format 2")
+            val items = ArrayList<LockedResolution>()
+            for (row in doc.rows("resolutions")) {
+                val graph = parseGraph(row, origin.parent ?: Path.fromString("."))
+                if (items.any { it.key == graph.key })
+                    invalid("duplicate resolution for " + graph.root)
+                items.add(graph)
+            }
+            return Lockfile(origin, items)
+        }
+    }
+    public fun graph(key: ResolutionKey): LockedResolution = resolutions.find { it.key == key } ?:
+        invalid(
+            origin.display() +
+                ": missing resolution " +
+                key.root +
+                " " +
+                key.purpose +
+                " " +
+                key.target +
+                "; run scoop pm resolve"
+        )
+    public fun graph(
+        project: Project,
+        target: String,
+        purpose: String = "production"
+    ): LockedResolution {
+        val graph = graph(ResolutionKey(project.root, purpose, target))
+        if (graph.root !=
+            project.manifest.coordinate.id ||
+            graph.node(graph.root).kind !=
+            project.manifest.kind
+        )
+            invalid("stale lock for " + project.root + "; run scoop pm resolve")
+        return graph
+    }
+}

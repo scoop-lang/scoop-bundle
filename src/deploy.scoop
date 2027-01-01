@@ -50,8 +50,17 @@ fun windowsName(text: String) {
     )
 }
 
-class Deployment(val input: Input, val format: String, val scratch: Path, val next: Path) {
+class Deployment(
+    val input: Input,
+    val format: String,
+    val scratch: Path,
+    val next: Path,
+    val plan: PackagePlan = input.plan(format),
+    val preview: Boolean = false
+) {
     val inputs = Inputs()
+    val loads = ArrayList<(String, String, String)>()
+    var minimum = 0L
     val config: Settings get() = input.config
     val target: Target get() = input.target
     val tools = Tools(input.config, inputs)
@@ -59,10 +68,17 @@ class Deployment(val input: Input, val format: String, val scratch: Path, val ne
     val mainName: String get() = config.name + (if (target.os == "windows") ".exe" else "")
     val mainDest: String get() = joinPath(directory("executable"), mainName)
     val artifact: String get() = config.displayName + ".app"
-    val root: Path get() = if (format == "app") next.at(artifact) else scratch.at("payload")
+    val root: Path
+        get() = when (format) {
+            case "app" -> next.at(artifact)
+            else ->
+                if (format in ["web", "framework", "xcframework"])
+                    next.at("package")
+                else
+                    scratch.at("payload")
+        }
     val sources = LinkedHashMap<String, Path>()
     val directories = LinkedHashSet<String>()
-    private val explicit = HashSet<String>()
     private val names = HashMap<String, String>()
 
     fun directory(kind: String): String {
@@ -90,7 +106,7 @@ class Deployment(val input: Input, val format: String, val scratch: Path, val ne
     fun unused(name: String) {
         ensure(!has(name), "generated package destination conflicts with a payload entry: " + name)
     }
-    private fun register(name: String, dir: Boolean, declared: Boolean = true) {
+    private fun register(name: String, dir: Boolean) {
         if (name == "") return
         if (target.os == "windows") windowsName(baseOf(name))
         val folded = key(name)
@@ -100,22 +116,16 @@ class Deployment(val input: Input, val format: String, val scratch: Path, val ne
                 "case-insensitive package destination collision: " + name
             )
             ensure(
-                dir && name in directories && (!declared || !(name in explicit)),
+                dir && name in directories,
                 "duplicate package destination " + name
             )
-            if (declared) {
-                val _ = explicit.add(name)
-            }
             return
         }
-        register(parentOf(name), true, false)
+        register(parentOf(name), true)
         names[folded] = name
         if (dir) {
             val _ = directories.add(name)
-            if (declared) {
-                val _ = explicit.add(name)
-            }
-            root.at(name).createDirectory()
+            if (!preview) root.at(name).createDirectory()
         }
     }
     fun generated(name: String): Path {
@@ -124,6 +134,7 @@ class Deployment(val input: Input, val format: String, val scratch: Path, val ne
         return root.at(name)
     }
     fun link(name: String, linkTarget: String) {
+        if (preview) return
         if (has(name) &&
             root.at(name).metadata(false).kind ==
             FileKind.SymbolicLink &&
@@ -140,7 +151,7 @@ class Deployment(val input: Input, val format: String, val scratch: Path, val ne
             case FileKind.SymbolicLink -> {
                 ensure(target.os != "windows", "installer payload cannot express symlink " + name)
                 register(name, false)
-                root.at(name).createSymbolicLink(source.readSymbolicLink())
+                if (!preview) root.at(name).createSymbolicLink(source.readSymbolicLink())
             }
 
             case FileKind.Directory -> {
@@ -157,7 +168,15 @@ class Deployment(val input: Input, val format: String, val scratch: Path, val ne
             }
 
             case FileKind.Regular -> {
+                if (sources.containsKey(name) &&
+                    sources[name]!!.canonicalize() ==
+                    source.canonicalize()
+                )
+                    return
                 register(name, false)
+                sources[name] = source
+                if (preview) return
+                inputs.content(source)
                 val output = root.at(name)
                 val _ = source.copyTo(output)
                 if (target.os != "windows") {
@@ -165,20 +184,32 @@ class Deployment(val input: Input, val format: String, val scratch: Path, val ne
                     if ((output.metadata().permissions and 0x1ff) != mode)
                         tools.run("chmod", [mode.toString(8), output.decodeUtf8()])
                 }
-                sources[name] = source
             }
 
             else -> fail(source.display() + " is not a regular file, directory or symlink")
         }
     }
     fun payload() {
-        root.createDirectory()
+        if (!preview) root.createDirectory()
         inputs.watch(executablePath())
         inputs.watch(config.source)
         for (dir in config.libraries)
             inputs.watch(dir)
         inputs.watch(input.executable)
         add(input.executable.canonicalize(), mainDest, true)
+        for ((_, request) in plan.requests) {
+            val dest = joinPath(
+                directory(
+                    if (request.kind in ["document", "license"]) "resource" else request.kind
+                ),
+                request.dest
+            )
+            try {
+                add(request.source, dest)
+            } catch (e: Exception) {
+                fail(request.owners.joinToString(", ") + ": " + (e.message ?: "invalid payload"))
+            }
+        }
         for (item in config.files) {
             if (item.matches(target)) {
                 add(

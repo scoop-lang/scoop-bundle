@@ -205,8 +205,6 @@ private fun Deployment.signApp(images: List<MachImage>) {
 
 fun buildApp(d: Deployment): String {
     d.payload()
-    for (resource in d.input.resources)
-        d.add(resource, "Contents/Resources/" + resource.leaf())
     val code = d.collectMach()
     val modes = HashMap<Path, Int>()
     var minimum = 0L

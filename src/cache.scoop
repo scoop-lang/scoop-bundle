@@ -1,6 +1,8 @@
 package scoop.bundle
 
 import scoop.collections.*
+import scoop.crypto.*
+import scoop.io.encoding.Base64
 import scoop.json.*
 import scoop.platform.env.*
 import scoop.platform.fs.*
@@ -8,13 +10,17 @@ import scoop.platform.io.*
 import scoop.text.*
 import scoop.toml.*
 
+fun fileDigest(source: Path): String = Base64
+    .Default
+    .encode(digest(DigestAlgorithm.Sha256, source.readAllBytes()))
+
 private fun snapshot(source: Path): String {
     if (!source.exists(followLinks = false)) return "missing"
     val st = source.metadata(followLinks = false)
     val stamp = st.modifiedAt
     val kind = when (st.kind) {
         case FileKind.Directory -> "d"
-        case FileKind.SymbolicLink -> "l"
+        case FileKind.SymbolicLink -> "l" + source.readSymbolicLink().display()
         else -> "f"
     }
     return f"${kind}:${st.size}:${st.permissions}:${stamp.epochSeconds}:${
@@ -26,10 +32,19 @@ fun JsonObjectBuilder.str(key: String, value: String) {
     add(key, JsonValue.fromString(value))
 }
 
-fun cacheKey(input: Input, format: String): String = Json
+fun cacheKey(input: Input, format: String, plan: PackagePlan = input.plan(format)): String = Json
     .stringify(
         jsonObject {
             str("format", format)
+            add("plan", plan.describe())
+            add(
+                "slices",
+                jsonArray {
+                    for (slice in input.slices)
+                        add(slice.jsonPath())
+                }
+            )
+            if (input.header != None) add("header", input.header!!.jsonPath())
             str("target", input.target.triple)
             str("profile", input.profile)
             add("executable", input.executable.jsonPath())
@@ -52,6 +67,20 @@ fun cacheKey(input: Input, format: String): String = Json
 
 private const val recordName = ".bundle-state.json"
 
+// Directory products can be partially deleted even when their root survives.
+private fun outputTree(path: Path): JsonValue {
+    val kind = path.metadata(false).kind
+    return jsonObject {
+        if (kind == FileKind.Directory) {
+            for (file in path.children())
+                add(file.leaf(), outputTree(file))
+        } else if (kind == FileKind.SymbolicLink)
+            str("link", path.readSymbolicLink().display())
+        else
+            str("digest", fileDigest(path))
+    }
+}
+
 fun cached(directory: Path, key: String): Path? {
     val file = directory.at(recordName)
     if (!file.isFile()) return None
@@ -71,23 +100,38 @@ fun cached(directory: Path, key: String): Path? {
         return None
     val result = directory.at(record.text("artifact"))
     if (!result.exists()) return None
+    if (result.isDir() && record["tree"]?.asString() != Some(Json.stringify(outputTree(result))))
+        return None
     for (item in record.field("inputs").elements()) {
-        if (snapshot(item.field("path").pathValue()) != item.text("state")) return None
+        val file = item.field("path").pathValue()
+        if (snapshot(file) != item.text("state")) return None
+        if (item["digest"]?.asString() != None && item.text("digest") != fileDigest(file))
+            return None
     }
     return Some(result)
 }
 
 class Inputs {
     private val watches = LinkedHashMap<Path, String>()
+    private val digests = HashMap<Path, String>()
+    fun content(file: Path) {
+        watch(file)
+        if (!digests.containsKey(file) && file.isFile()) digests[file] = fileDigest(file)
+    }
     fun watch(file: Path) {
         if (!watches.containsKey(file)) watches[file] = snapshot(file)
     }
     fun save(directory: Path, key: String, artifact: String) {
         val entries = watches
+        val fingerprints = digests
+        for ((path, hash) in fingerprints)
+            ensure(hash == fileDigest(path), "input changed during packaging: " + path.display())
         val record = jsonObject {
             add("schema", JsonValue.fromLong(1L))
             str("key", key)
             str("artifact", artifact)
+            if (directory.at(artifact).isDir())
+                str("tree", Json.stringify(outputTree(directory.at(artifact))))
             add(
                 "inputs",
                 jsonArray {
@@ -96,6 +140,8 @@ class Inputs {
                             jsonObject {
                                 add("path", file.jsonPath())
                                 str("state", stamp)
+                                if (fingerprints.containsKey(file))
+                                    str("digest", fingerprints[file]!!)
                             }
                         )
                 }
@@ -178,7 +224,8 @@ fun packageFormat(
         .use { file ->
             file
                 .withLock {
-                    val key = cacheKey(input, format)
+                    val plan = input.plan(format)
+                    val key = cacheKey(input, format, plan)
                     val hit = if (force) None else cached(directory, key)
                     when (hit) {
                         case Some(val previous) -> Artifact(previous, true)
@@ -188,7 +235,9 @@ fun packageFormat(
                             val next = scratch.at("publish")
                             try {
                                 next.createDirectory()
-                                val deployment = Deployment(input, format, scratch, next)
+                                val deployment = Deployment(input, format, scratch, next, plan)
+                                for (file in plan.watched)
+                                    deployment.inputs.content(file)
                                 val artifact = build(deployment)
                                 ensure(
                                     next.at(artifact).exists(),

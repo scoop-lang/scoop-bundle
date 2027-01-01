@@ -60,7 +60,7 @@ private fun validateSchema(t: TomlValue) {
             "bundle",
             "identifier name version display-name description license repository homepage publisher",
             lists = "icons library-search-paths",
-            tables = "schema files macos linux windows tools"
+            tables = "schema files requires providers macos linux windows tools apple"
         )
     ensure(t["schema"]?.asLong() == Some(1L), "bundle.schema must be 1")
     val tools = t.table("tools")
@@ -190,7 +190,7 @@ struct Target(val triple: String, val os: String, val arch: String, val abi: Str
     fun requireHost() {
         val host = hostName()
         ensure(
-            os == host && host != "other",
+            (os == host && host != "other") || abi == "wasmgc" || (os == "ios" && host == "darwin"),
             f"target ${triple} must be packaged on ${os}, current host is ${host}"
         )
     }

@@ -5,6 +5,7 @@ import scoop.json.*
 import scoop.platform.env.*
 import scoop.platform.fs.*
 import scoop.text.*
+import scoop.project.*
 import scoop.toml.*
 
 struct Input(
@@ -13,7 +14,13 @@ struct Input(
     val target: Target,
     val profile: String,
     val output: Path,
-    val resources: List<Path>
+    val resources: List<Path>,
+    val declarations: List<Declaration> = [],
+    val product: String = "executable",
+    val slices: List<Path> = [],
+    val header: Path? = None,
+    val origin: String = "prebuilt",
+    val shared: List<Path> = []
 ) {
     fun formats(selected: Array<String>): List<String> {
         val formats = if (selected.size > 0L)
@@ -21,6 +28,8 @@ struct Input(
         else
             config.data.table(target.section).strings("formats")
         if (formats.size > 0L) return formats.distinct()
+        if (target.abi == "wasmgc") return ["web"]
+        if (product != "executable" || target.os == "ios") return ["framework"]
         return [
             when (target.os) {
                 case "linux" -> "deb"
@@ -42,20 +51,13 @@ private fun external(file: Path): TomlValue {
     return doc["bundle"] ?: fail("missing [bundle] in " + file.display())
 }
 
-private fun selectedConfig(options: Options, member: JsonValue, manifest: Path): (TomlValue, Path) {
-    if (options.config != None) {
-        val file = path(options.config!!).absolute()
-        return (external(file), file)
-    }
-    val entry = member.field("tool")["bundle"] ?:
-        fail(manifest.display() + ": missing [tool.bundle] configuration")
-    val table = Toml.parse(entry.text("toml")).root
-    if ("config" in table.keys()) {
-        ensure(table.size == 1L, "tool.bundle.config cannot be combined with inline fields")
-        val file = manifest.dir().at(table.required("config"))
-        return (external(file), file)
-    }
-    return (table, manifest)
+fun bundleTable(table: TomlValue, manifest: Path, library: Boolean): (TomlValue, Path) {
+    if (!table.containsKey("config")) return (table, manifest)
+    ensure(table.size == 1L, "tool.bundle.config cannot be combined with inline fields")
+    val ref = table.required("config")
+    val file = manifest.dir().at(if (library) relativeDestination(ref) else ref)
+    if (library) within(file, manifest.dir())
+    return (external(file), file)
 }
 
 fun ArrayList<String>.option(flag: String, value: String?) {
@@ -71,21 +73,6 @@ private fun Options.driverOptions(): ArrayList<String> {
     if (root != "") args.option("--sysroot", Some(path(root).absolute().decodeUtf8()))
     args.option("--package-manager", pm)
     return args
-}
-
-private fun selectMember(result: JsonValue): JsonValue {
-    val protocol = result.field("format").asLong()
-    ensure(
-        protocol == 19L,
-        f"scoop-bundle requires PM members protocol 19, got ${
-            protocol
-        }; update the paired Scoop tools"
-    )
-    val members = result.field("members").elements().filter { it.field("selected").asBoolean() }
-    ensure(members.size == 1L, "bundle requires exactly one selected Cone; use -p group:name")
-    val selected = members[0L]
-    ensure(selected.text("kind") == "executable", "bundle requires an executable Cone")
-    return selected
 }
 
 private fun Options.buildArgs(manifest: Path, dir: Path, mode: String): List<String> {
@@ -124,66 +111,279 @@ fun prepare(options: Options): Input {
             target,
             "prebuilt",
             options.outputRoot(path(options.targetDir ?: "target").absolute()),
-            []
+            [], slices = options.slices.map { path(it).absolute() }
         )
     }
     val defaultDriver = if (hostName() == "windows") "sco.exe" else "scoop"
     val driver = path(options.driver ?: (envText("SCOOP_DRIVER") ?: defaultDriver))
-    val args = options.driverOptions()
-    args.addAll(["pm", "--diagnostic-format", "human", "members", "--json"])
-    if (options.root != None) args.add(options.root!!)
-    args.option("-p", options.member)
-    val members = Json.parse(runTool(driver, args, true))
-    val member = selectMember(members)
-    val coordinate = member.text("coordinate").split(":")
-    ensure(coordinate.size == 3L, "invalid PM member coordinate")
-    val manifest = member.field("manifest").pathValue()
-    val(data, file) = selectedConfig(options, member, manifest)
+    val ws = Workspace.open(path(options.root ?: "."))
+    val project = when (options.member) {
+        case Some(val id) -> ws.project(id)
+
+        case None -> {
+            ensure(
+                ws.selected.size == 1L,
+                "bundle requires exactly one selected Cone; use -p group:name"
+            )
+            ws.selected[0L]
+        }
+    }
+    val m = project.manifest
+    val coordinate = m.coordinate
+    ensure(
+        m.kind in ["executable", "native-app", "dynamic-library"],
+        "expected executable, native-app or dynamic-library"
+    )
+    val dir = when (options.targetDir) {
+        case Some(val value) -> path(value).absolute()
+        case None -> ws.root.at("target")
+    }
+    val record = when (options.record) {
+        case Some(val file) -> Json.parse(path(file).readText())
+        case None ->
+            try {
+                Json
+                    .parse(
+                        runTool(
+                            driver,
+                            options.buildArgs(m.origin, dir, options.profile ?: "release"),
+                            true
+                        )
+                    )
+            } catch (error: BundleError) {
+                fail("Scoop build failed; no bundle was generated: " + error.detail)
+            }
+    }
+    val mode = record.text("profile")
+    ensure(
+        mode in
+            ["debug", "release"] &&
+            mode ==
+            (options.profile ?: (if (options.record == None) "release" else mode)),
+        "build profile does not match the request"
+    )
+    val target = targetFor(record.text("target"))
+    ensure(
+        target.triple == (options.target ?: target.triple),
+        "build target does not match the request"
+    )
+    target.requireHost()
+    val product = record.text("kind")
+    ensure(
+        record.field("schema").asLong() ==
+            2L &&
+            product ==
+            m.kind &&
+            record.field("root").field("coordinate").idText() ==
+            coordinate.id,
+        "build record does not match " + coordinate.id
+    )
+    val binary = record.field("output").pathValue().absolute()
+    val web = target.abi == "wasmgc"
+    if (web)
+        ensure(
+            product ==
+                "executable" &&
+                record.text("output_layout") ==
+                "web-application" &&
+                record.field("entry").pathValue().absolute().normalizeLexically() ==
+                binary.at("app.mjs").normalizeLexically(),
+            "expected a web-application with app.mjs entry"
+        )
+    val(raw, file) = when (options.config) {
+        case Some(val custom) -> {
+            val file = path(custom).absolute()
+            (external(file), file)
+        }
+
+        case None ->
+            bundleTable(
+                m.tool("bundle") ?:
+                    (
+                        if (web || product != "executable")
+                            tomlTable { add("schema", TomlValue.fromLong(1L)) }
+                        else
+                            fail("missing [tool.bundle] in " + m.origin.display())
+                    ),
+                m.origin,
+                false
+            )
+    }
+    val data = if ((web || product != "executable") && !raw.containsKey("identifier"))
+        raw
+            .withField(
+                "identifier",
+                TomlValue.fromString("org.scoop." + coordinate.key.name.replace("_", "-"))
+            )
+    else
+        raw
+    val meta = jsonObject {
+        for (key in ["description", "license", "homepage", "repository"]) {
+            if (m.cone.containsKey(key)) str(key, m.cone.required(key))
+        }
+    }
     val config = settings(
         data,
         file,
-        Some(coordinate[1L]),
-        Some(coordinate[2L]),
-        member.field("metadata"),
+        Some(coordinate.key.name),
+        Some(coordinate.version),
+        meta,
         options.deployment
     )
-    val mode = options.profile ?: "release"
-    val dir = when (options.targetDir) {
-        case Some(val value) -> path(value).absolute()
-        case None -> members.field("root").pathValue().at("target")
-    }
-    val output = try {
-        runTool(driver, options.buildArgs(manifest, dir, mode), true)
-    } catch (error: BundleError) {
-        fail("Scoop build failed; no bundle was generated: " + error.detail)
-    }
-    val record = Json.parse(output)
-    val reported = record.field("root").field("coordinate")
+    val graph = ws.readLockfile().graph(project, target.triple)
+    val reported = record.field("dependencies").elements().map { it.field("coordinate").idText() }
     ensure(
-        record.text("kind") ==
-            "executable" &&
-            reported.text("group") ==
-            coordinate[0L] &&
-            reported.text("name") ==
-            coordinate[1L] &&
-            reported.text("version") ==
-            coordinate[2L],
-        "Scoop build did not return the selected executable record"
+        graph.nodes.size ==
+            reported.distinct().size +
+            1L &&
+            reported.all { it != graph.root && graph.contains(it) },
+        "build dependencies differ from " + ws.root.display() + "/Cone.lock"
     )
-    val target = targetFor(record.text("target"))
-    target.requireHost()
-    ensure(record.text("profile") == mode, "build profile does not match the request")
+    val declarations = options.declarations(driver, m, graph)
     val resources = ArrayList<Path>()
-    for (item in record.field("native_outputs").elements()) {
-        for (resource in item.field("resources").elements())
-            resources.add(resource.pathValue())
+    val shared = ArrayList<Path>()
+    if (!web) {
+        for (item in record.field("native_outputs").elements()) {
+            if (item["linkage"]?.asString() == Some("dynamic"))
+                shared.add(item.field("library").pathValue())
+            for (dep in item["dependencies"]?.elements() ?: []) {
+                if (dep.text("linkage") == "dynamic") shared.add(dep.field("library").pathValue())
+            }
+            for (resource in item.field("resources").elements())
+                resources.add(resource.pathValue())
+        }
     }
     return Input(
         config,
-        record.field("output").pathValue(),
+        binary,
         target,
         mode,
         options.outputRoot(dir),
-        resources.distinct().sortedBy { it.display() }
+        resources.distinct().sortedBy { it.display() },
+        declarations,
+        product,
+        options.slices.map { path(it).absolute() },
+        record["header"]?.pathValue(),
+        graph.root, shared.distinct()
     )
+}
+
+private fun JsonValue.idText(): String = text("group") + ":" + text("name") + ":" + text("version")
+
+// PM supplies prepared locations only. Never use metadata edges to replace the selected lock graph.
+private fun Options.locations(driver: Path, root: ConeManifest, graph: LockedResolution): Map<
+    String,
+    Path
+> {
+    val paths = HashMap<String, Path>()
+    if (manifestMap != None) {
+        val file = path(manifestMap!!).absolute()
+        val table = Toml.parse(file.readText()).root.table("manifests")
+        for ((id, value) in table.members()) {
+            ensure(graph.contains(id), "unknown manifest mapping " + id)
+            paths[id] = file.dir().at(value.asString())
+        }
+    }
+    if (!graph
+        .nodes
+        .values
+        .any { (it.source.kind in ["registry", "git"]) && !paths.containsKey(it.id) }
+    )
+        return paths
+    val args = driverOptions()
+    args
+        .addAll(
+            [
+                "pm",
+                "--diagnostic-format",
+                "human",
+                "metadata",
+                "--json",
+                "--offline",
+                "--target",
+                graph.key.target,
+                root.origin.decodeUtf8()
+            ]
+        )
+    args.option("-p", member)
+    val data = Json.parse(runTool(driver, args))
+    val row = data
+        .field("resolutions")
+        .elements()
+        .find {
+            it.text("root") ==
+                graph.key.root &&
+                it.text("coordinate") ==
+                graph.root &&
+                it.text("purpose") ==
+                "production" &&
+                it.text("target") ==
+                graph.key.target
+        } ?:
+        fail("metadata does not match locked project " + graph.root)
+    for (n in row.field("nodes").elements()) {
+        val cone = n.field("cone")
+        if (cone.text("input") != "source") continue
+        val config = cone.field("config")
+        val id = config
+            .field("manifest")
+            .field("semantic")
+            .field("coordinate")
+            .elements()
+            .joinToString(":") { it.asString() }
+        if (!paths.containsKey(id)) paths[id] = config.field("manifest_path").pathValue()
+    }
+    return paths
+}
+
+private fun Options.declarations(driver: Path, root: ConeManifest, graph: LockedResolution): List<
+    Declaration
+> {
+    val paths = locations(driver, root, graph)
+    val result = ArrayList<Declaration>()
+    for (id in graph.transitiveDependencies(graph.root).sortedBy { it }) {
+        val node = graph.node(id)
+        val chain = graph.shortestPath(graph.root, id).joinToString(" -> ")
+        if (node.source.kind ==
+            "sysroot" &&
+            node.source.data.required("name") ==
+            "scoop.core" &&
+            node.coordinate.key.id ==
+            "scoop:scoop.core" &&
+            !paths.containsKey(id)
+        )
+            continue
+        val file = if (node.source.kind == "path")
+            node.source.path!!.at("Cone.toml")
+        else
+            paths[id] ?:
+                fail(
+                    "SourceUnavailable: " +
+                        chain +
+                        " (" +
+                        node.source.kind +
+                        ", " +
+                        graph.key.target +
+                        "), supply --manifest-map"
+                )
+        try {
+            val ws = Workspace.open(file)
+            val manifest = ws.project(node.coordinate.key.id).manifest
+            ensure(
+                manifest.origin.canonicalize() ==
+                    file.canonicalize() &&
+                    manifest.coordinate.id ==
+                    id &&
+                    manifest.kind ==
+                    node.kind,
+                "manifest does not match " + id
+            )
+            val table = manifest.tool("bundle") ?: continue
+            val(data, source) = bundleTable(table, file, true)
+            result.add(Declaration(node.coordinate, chain, source, file.dir(), data))
+        } catch (e: Exception) {
+            fail(chain + " at " + file.display() + ": " + (e.message ?: "invalid declaration"))
+        }
+    }
+    return result
 }

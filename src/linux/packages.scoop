@@ -65,7 +65,7 @@ fun Deployment.debian(): String {
         "\nPriority: optional\nDescription: " +
         description +
         "\n"
-    val depends = deb.strings("depends")
+    val depends = plan.conditions.keys.toList()
     if (depends.size > 0L)
         control += "Depends: " + depends.joinToString(", ") { singleLine(it, "deb.depends") } + "\n"
     val homepage = config.meta("homepage")
@@ -137,12 +137,7 @@ fun Deployment.rpm(): String {
             "\nAutoReqProv: no\n"
     val homepage = config.meta("homepage")
     if (homepage != None) header += "URL: " + rpmText(singleLine(homepage!!, "homepage")) + "\n"
-    for (req in options.strings("requires")) {
-        val parts = singleLine(req, "rpm.requires").split(" ").filter { it != "" }
-        ensure(
-            parts.size == 1L || (parts.size == 3L && parts[1L] in ["=", ">=", "<=", ">", "<"]),
-            "RPM requirement must be NAME or NAME OP VERSION"
-        )
+    for (req in plan.conditions.keys) {
         header += "Requires: " + rpmText(req) + "\n"
     }
     spec

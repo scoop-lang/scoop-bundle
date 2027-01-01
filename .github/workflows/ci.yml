@@ -85,12 +85,15 @@ jobs:
         run: |
           driver=scoop
           if [[ "$RUNNER_OS" == Windows ]]; then driver=sco; fi
-          "$driver" fmt --check .
-          "$driver" check . --release
-          "$driver" check . --tests --release
-          "$driver" test . --release
-          "$driver" build . --release
-          "$driver" pm package --check . --offline
+          "$driver" fmt --check --workspace .
+          "$driver" check . --workspace --release
+          "$driver" check . --workspace --tests --release
+          "$driver" test . --workspace --release
+          "$driver" build . --workspace --release
+          "$driver" pm package -p scoop:scoop.project --check . --offline
+      - name: Consume both source archives through an isolated candidate registry
+        if: matrix.runner == 'ubuntu-26.04'
+        run: python3 integration/check_candidate.py
       - name: Check native packages and run extracted applications
         shell: bash
         run: |
@@ -138,20 +141,28 @@ jobs:
           EXPECTED_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          # scoop-bundle is a single Cone at the repository root.
           tag=$(python3 - <<'PY'
-          import tomllib
+          import os, tomllib
           from pathlib import Path
-          cone = tomllib.loads(Path("project/Cone.toml").read_text())["cone"]
-          print(f"{cone['group']}/{cone['name']}/v{cone['version']}")
+          allowed = {}
+          for member, name in [(".", "scoop-bundle"), ("scoop.project", "scoop.project")]:
+              cone = tomllib.loads((Path("project") / member / "Cone.toml").read_text())["cone"]
+              if (cone["group"], cone["name"]) != ("scoop", name):
+                  raise SystemExit("Unexpected package coordinate")
+              allowed[f"scoop/{name}/v{cone['version']}"] = name
+          tag = os.environ["EXPECTED_TAG"] or next(iter(allowed))
+          if tag not in allowed:
+              raise SystemExit(f"Expected one of {list(allowed)}")
+          print(tag)
           PY
           )
-          if [[ -n "$EXPECTED_TAG" && "$EXPECTED_TAG" != "$tag" ]]; then
-            echo "Expected $tag from Cone.toml, got $EXPECTED_TAG" >&2
-            exit 1
-          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          scoop-pm package project --offline --target-dir "$RUNNER_TEMP/packages"
+          package=${tag%/*}
+          selector=${package/\//:}
+          if [[ "${{ github.event_name }}" == push && "$GITHUB_REF_TYPE" == tag && "$selector" == scoop:scoop-bundle ]]; then
+            scoop pm package project -p "$selector" --check
+          fi
+          scoop-pm package project -p "$selector" --offline --target-dir "$RUNNER_TEMP/packages"
           archive="$RUNNER_TEMP/packages/package/${tag%/*}/${tag##*/v}.tar.zst"
           scoop-pm registry init --root candidate
           scoop-pm registry add --root candidate "$archive"

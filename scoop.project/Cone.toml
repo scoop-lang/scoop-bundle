@@ -1,0 +1,26 @@
+schema = 1
+
+[cone]
+group = "scoop"
+name = "scoop.project"
+version = "0.1.0"
+kind = "library"
+description = "只读访问 Scoop 项目、工作区和锁定依赖图"
+license = "MIT OR Apache-2.0"
+authors = [{ name = "Scoop contributors", url = "https://github.com/scoop-lang" }]
+repository = "https://github.com/scoop-lang/scoop-bundle"
+homepage = "https://scoop-lang.org/"
+readme = "README.md"
+categories = ["tools"]
+keywords = ["workspace", "manifest", "dependencies"]
+
+[dependencies]
+"scoop:scoop.std" = "0.2.0"
+"scoop:scoop.platform" = "0.2.0"
+"scoop:scoop.toml" = "0.2.0"
+
+[test-dependencies]
+"scoop:scoop.test" = "0.1.0"
+
+[publish]
+include = ["src", "tests", "README.md", "LICENSE-APACHE", "LICENSE-MIT"]
